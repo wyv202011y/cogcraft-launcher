@@ -529,11 +529,17 @@ class Pipeline:
 
             def fetch_one(u):
                 """按需用 Range 分块；分块出问题立刻回退单线程，别卡死整个包。"""
-                if split_parts > 1 and fsize >= _SPLIT_MIN:
+                parts = split_parts
+                if parts > 1 and "cogcraft.top" in u:
+                    # 自家站 nginx 有 limit_conn perip 8，分块数必须压在它下面，
+                    # 否则一口气 16 条连接直接 429。当前清单里自家站最大文件只有
+                    # 1.1MB（够不到 4MB 阈值），但哪天自托管大 mod 就会出现，先挡住。
+                    parts = min(parts, 5)
+                if parts > 1 and fsize >= _SPLIT_MIN:
                     import net
                     if net.supports_ranges(u):
                         try:
-                            net.download_ranges(u, dest, fsize, parts=split_parts)
+                            net.download_ranges(u, dest, fsize, parts=parts)
                             return
                         except Exception as ex:
                             self.log(f"[split] {f['path']} 分块失败回退单线程：{ex}")

@@ -3,7 +3,7 @@
 
 'use strict';
 
-const WNAME = ['欢迎', '登录账号', '绑定 QQ', '硬件检测', '选择版本', '加入交流群', '准备就绪'];
+const WNAME = ['欢迎', '登录账号', '加入交流群', '绑定 QQ', '硬件检测', '选择版本', '准备就绪'];
 let authMode = 'login';   // 'login' | 'register'，登录步内部切换用
 // 群信息：与官网导航栏同源（463960828），改群时这里和站上一起改
 const QQ_GROUP = '463960828';
@@ -106,16 +106,16 @@ function renderWizard(){
     }
   }
 
-  if (wStep === 2){
+  if (wStep === 3){
     body.innerHTML =
       '<div class="wsec">绑定你的 QQ</div>' +
       '<div class="wsub">绑定之后，服务器通知、活动、处理问题都能直接找到你。<br>' +
-        '<span style="color:#4a5260">不绑也能继续用，以后在设置里随时补。</span></div>' +
+        '<span style="color:#4a5260">这一步必须完成 —— 绑好才能进服务器。</span></div>' +
       '<div class="bindarea" id="bindArea"><div class="bindwait">正在获取验证码…</div></div>';
     fillBindArea();
   }
 
-  if (wStep === 3){
+  if (wStep === 4){
     const hw = st.hardware || {};
     const cpu = hw.cpu || {}, ram = hw.ram || {};
     const gpu = (hw.gpu || [])[0] || {};
@@ -148,7 +148,7 @@ function renderWizard(){
         '</b>。<br><span style="color:#4a5260">' + reason + '</span></div>';
   }
 
-  if (wStep === 4){
+  if (wStep === 5){
     body.innerHTML =
       '<div class="wsec">选一个版本</div>' +
       '<div class="vcards">' + variants.map(v => {
@@ -170,7 +170,7 @@ function renderWizard(){
     });
   }
 
-  if (wStep === 5){
+  if (wStep === 2){
     body.innerHTML =
       '<div class="wsec">装之前先进个群</div>' +
       '<div class="qqbox">' +
@@ -186,7 +186,7 @@ function renderWizard(){
       '</div>' +
       '<div class="wsub" style="margin-top:16px">' +
         '装好之后如果崩了、卡了、进不去服，在群里说一声比一个人瞎试快得多。<br>' +
-        '<span style="color:#4a5260">不着急也可以先跳过，装完再进群。</span></div>';
+        '<span style="color:#4a5260">下一步要绑 QQ，验证码得在群里发出来 —— 所以先进群。</span></div>';
     bindQQStep();
   }
 
@@ -366,14 +366,19 @@ window.__steps = updateSteps;
 
 // ══════════════ 绑定 QQ（引导第 3 步的大板块）══════════════
 // 流程在 10-account.js 的 bindStart() 里 —— 那是唯一实现（引导与账号面板共用）。
-// 这里只给容器和「先不绑」的去向，别再往这里长第二份。
+// 这里只给容器，别再往这里长第二份。
 async function fillBindArea(){
   const box = $('bindArea');
   if (!box) return;
+  // 不管登录与否，「下一步」在绑定完成前一律不能点 —— 登录态丢了也不能
+  // 顺着这个漏洞往下走（回退用「上一步」）。
+  $('wNext').disabled = true;
   if (!(S && S.auth && S.auth.logged_in)){
     box.innerHTML = '<div class="binderr">这一步需要先登录账号。</div>';
     return;
   }
+  // 这一步没有跳过口子：绑好之前「下一步」是灰的。
+  // 只靠前端按钮拦不住（能直接调 RPC），后端 app.py launch() 里还有一道。
   bindSkipCount = 0;
-  await bindStart(box, { onSkip: () => { wStep++; renderWizard(); } });
+  await bindStart(box, { onBound: () => { if ($('wNext')) $('wNext').disabled = false; } });
 }

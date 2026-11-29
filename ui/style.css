@@ -337,11 +337,6 @@ input[type=text]:focus{ border-color:#2f4a7a; }
 .bindops{ display:flex; gap:10px; margin-top:16px; }
 .bindops .btn{ flex:1; }
 
-.bindskip{ margin-top:22px; text-align:center; }
-.bindskip a{ font-size:12.5px; color:var(--muted); cursor:pointer;
-  border-bottom:1px dashed rgba(92,100,114,.45); padding-bottom:1px; transition:color .14s; }
-.bindskip a:hover{ color:#8b95a4; }
-
 /* 已绑定 */
 .binddone{ background:rgba(95,184,124,.06); border:1px solid rgba(95,184,124,.26);
   border-radius:16px; padding:34px 24px; text-align:center; }

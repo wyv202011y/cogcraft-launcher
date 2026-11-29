@@ -1066,6 +1066,15 @@ class Api:
 
     def launch(self) -> dict:
         """不检查文件，直接启动。供界面在「已就绪」状态下调用。"""
+        # 强制绑定 QQ 的总闸。前端把「下一步」置灰只是体验，绕不过去的人
+        # 可以直接调这个 RPC，所以判一次在这里。查不到状态一律当没绑：
+        # 宁可让他重试，也不能因为一次网络抖动就放行。
+        st = self.auth_bind_status()
+        if not (st.get("ok") and st.get("bound")):
+            # auth_bind_status 自己的错（"先登录。"/查不到）直接透出来，
+            # 别用统一话术盖掉 —— 玩家得知道到底是没绑还是没登录。
+            reason = st.get("error") or "还没绑定 QQ，把引导里的绑定做完再启动游戏。"
+            return {"ok": False, "error": reason}
         if not self._busy.acquire(blocking=False):
             return {"ok": False, "error": "任务已在进行中"}
         try:

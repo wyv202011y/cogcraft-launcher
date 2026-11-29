@@ -49,6 +49,8 @@ function bindDone(box, qq, opts){
       '<div class="binddone-t">已绑定 QQ ' + bindEsc(qq) + '</div>' +
       '<div class="binddone-s">以后服务器有通知会直接发到这里</div>' +
     '</div>';
+  // 绑定成功即通知调用方（引导里用它解禁「下一步」）
+  if (opts && opts.onBound) opts.onBound();
   if (opts && opts.onDone){
     const ops = acctEl('div', 'bindops');
     bindBtn(ops, '完成', () => opts.onDone());
@@ -57,7 +59,7 @@ function bindDone(box, qq, opts){
 }
 
 // ── 唯一实现：引导第 3 步与账号面板都走这里 ──
-// opts: {onBack, onDone, onSkip, backText}
+// opts: {onBack, onDone, onBound, backText}
 async function bindStart(box, opts){
   opts = opts || {};
   bindStopTimers();
@@ -107,8 +109,7 @@ function bindShowCode(box, r, opts){
       '<div class="bindbig-cd" id="bindBigCd"></div>' +
     '</div>' +
     '<div class="bindops" id="bindOps"></div>' +
-    '<div class="bindops" id="bindOpsLater" style="display:none"></div>' +
-    (opts.onSkip ? '<div class="bindskip"><a id="bindSkip">先不绑，直接下一步</a></div>' : '');
+    '<div class="bindops" id="bindOpsLater" style="display:none"></div>';
 
   const ops = $('bindOps');
   bindBtn(ops, '复制', async (b) => {
@@ -118,7 +119,6 @@ function bindShowCode(box, r, opts){
   });
   bindBtn(ops, '换一个', () => bindStart(box, opts));
   if (opts.onBack) bindBtn(ops, opts.backText || '返回', () => opts.onBack());
-  if (opts.onSkip) $('bindSkip').onclick = () => opts.onSkip();
 
   bindRetryTimer = setTimeout(() => {
     const later = $('bindOpsLater');

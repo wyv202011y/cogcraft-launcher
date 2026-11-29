@@ -1215,8 +1215,6 @@ class Api:
                 self._log(f"[launch] 退出码 {code}，子进程输出尾巴：\n{tail}")
             except Exception:
                 pass
-            self.emit("phase", {"phase": "launch_failed", "code": code,
-                               "text": f"游戏启动失败（代码 {code}），日志里有详细原因"})
         oom = None
         # 用 game_dir() 而不是 settings["game_dir"]：测试模式资源在 client-test/，
         # 写死 settings 那个值会去错目录找日志，OOM 扫描永远扫空。
@@ -1225,8 +1223,12 @@ class Api:
             oom = jvm_mod.scan_log_for_oom(log)
         except Exception:
             pass
-        payload = {"phase": "exited", "code": code,
-                   "text": f"游戏已退出（代码 {code}）"}
+        # 非零退出一定是异常：把日志位置直接说在界面上，省得玩家来问"哪看日志"
+        if code != 0:
+            text = f"启动失败（代码 {code}）· 详细原因见 launcher.log"
+        else:
+            text = f"游戏已退出（代码 {code}）"
+        payload = {"phase": "exited", "code": code, "text": text}
         if oom:
             if oom["kind"] == "heap":
                 nxt, msg = jvm_mod.next_xmx_try(rec["xmx_mb"], self.hw)

@@ -98,5 +98,41 @@ with open(os.path.join(p, "authlib-9.9.9.jar"), "wb") as f:
     f.write(b"not the real authlib")
 check("authlib sha1 不匹配时不挂补丁", auth.texture_patch_jar(d) is None)
 
+print("[6] classpath 前缀与 ignoreList（patch jar 不能被模块化）")
+
+
+def _fake_merged(**kw):
+    m = {"libraries": [], "mainClass": "fake.Main",
+         "arguments": {"jvm": ["-DignoreList=client-extra,neoforge-21.1.265.jar",
+                               "-Djava.library.path=${natives_directory}",
+                               "-cp", "${classpath}"],
+                       "game": ["--username", "${auth_player_name}"]},
+         "assetIndex": {"id": "17"}}
+    m.update(kw)
+    return m
+
+
+import launch  # noqa: E402
+
+PATCH = "/tmp/x/authlib/texture-patch.jar"
+launch.merge_versions = lambda gd, nid: _fake_merged()
+cmd, _m = launch.build_command("/tmp/g", "neoforge-21.1.265", "/usr/bin/java",
+                               {"classpath_prefix": PATCH, "player_name": "t"})
+cp = cmd[cmd.index("-cp") + 1]
+check("patch jar 是 classpath 第一项", cp.split(os.pathsep)[0] == PATCH, cp[:80])
+il = [a for a in cmd if a.startswith("-DignoreList=")]
+check("ignoreList 存在且追上了 patch 文件名",
+      il and "texture-patch.jar" in il[0], il)
+check("原 ignoreList 内容没被覆盖",
+      il and "client-extra" in il[0] and "neoforge-21.1.265.jar" in il[0], il)
+
+cmd2, _m2 = launch.build_command("/tmp/g", "neoforge-21.1.265", "/usr/bin/java",
+                                 {"player_name": "t"})
+check("没有 patch 时不改动 ignoreList",
+      [a for a in cmd2 if a.startswith("-DignoreList=")][0] ==
+      "-DignoreList=client-extra,neoforge-21.1.265.jar")
+check("没有 patch 时 classpath 不含 patch",
+      PATCH not in cmd2[cmd2.index("-cp") + 1])
+
 print(f"\n通过 {PASS} 项，失败 {FAIL} 项")
 sys.exit(1 if FAIL else 0)

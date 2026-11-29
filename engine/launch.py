@@ -219,6 +219,19 @@ def build_command(game_dir, neoforge_id, java_exe, opts):
         return s
 
     jvm_args = flatten(merged["arguments"]["jvm"], osn, features, sub)
+    # 补丁 jar 也在 -cp 上，必须同时进 -DignoreList：bootstraplauncher 会把 -cp
+    # 上每个 jar 都模块化（文件名前缀命中 ignoreList 就跳过，client-extra 同理），
+    # 不跳过就会和 authlib-<ver>.jar 抢 com.mojang.authlib.yggdrasil 这个包。
+    # 进了 ignoreList 它照样留在 classpath、照样覆盖同名类，只是不进模块系统。
+    if opts.get("classpath_prefix"):
+        _name = os.path.basename(opts["classpath_prefix"])
+        for _i, _a in enumerate(jvm_args):
+            if _a.startswith("-DignoreList="):
+                if _name not in _a.split("=", 1)[1].split(","):
+                    jvm_args[_i] = _a + "," + _name
+                break
+        else:
+            jvm_args.append(f"-DignoreList={_name}")
     game_args = flatten(merged["arguments"]["game"], osn, features, sub)
 
     cmd = [java_exe]

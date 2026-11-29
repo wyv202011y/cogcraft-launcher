@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -1186,14 +1187,40 @@ class Api:
         if sys.platform == "win32":
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        # 完整命令进日志。秒退（退出码非 0）时这是唯一能看出「为什么」的东西：
+        # 玩家机器上没有控制台，之前 stdout/stderr 直接丢 DEVNULL，什么都留不下。
+        self._log("[launch] " + " ".join(shlex.quote(c) for c in cmd))
+        err_path = os.path.join(appdata_dir(), "game-stderr.log")
+        try:
+            err_fh = open(err_path, "w", encoding="utf-8", errors="replace")
+        except Exception:
+            err_fh = None
         self.proc = subprocess.Popen(cmd, cwd=self.game_dir(),
-                                     stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, startupinfo=si)
+                                     stdout=err_fh or subprocess.DEVNULL,
+                                     stderr=subprocess.STDOUT if err_fh else subprocess.DEVNULL,
+                                     startupinfo=si)
         self.emit("phase", {"phase": "running", "text": "游戏已启动"})
 
         code = self.proc.wait()
+        if err_fh:
+            try:
+                err_fh.close()
+            except Exception:
+                pass
+        if code != 0:
+            # 把子进程输出的尾巴记下来（JVM 参数错、agent 加载失败都在这里）
+            try:
+                with open(err_path, encoding="utf-8", errors="replace") as f:
+                    tail = f.read()[-4000:]
+                self._log(f"[launch] 退出码 {code}，子进程输出尾巴：\n{tail}")
+            except Exception:
+                pass
+            self.emit("phase", {"phase": "launch_failed", "code": code,
+                               "text": f"游戏启动失败（代码 {code}），日志里有详细原因"})
         oom = None
-        log = os.path.join(self.settings["game_dir"], "logs", "latest.log")
+        # 用 game_dir() 而不是 settings["game_dir"]：测试模式资源在 client-test/，
+        # 写死 settings 那个值会去错目录找日志，OOM 扫描永远扫空。
+        log = os.path.join(self.game_dir(), "logs", "latest.log")
         try:
             oom = jvm_mod.scan_log_for_oom(log)
         except Exception:

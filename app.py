@@ -1191,9 +1191,7 @@ class Api:
              # 平台编码，详见 engine/auth.py 顶部那段）。参数顺序不敏感。
              "extra_jvm": (auth_mod.yggdrasil_args(self.manifest)
                            + rec["jvm_args"]
-                           + (self.manifest.get("jvm", {}).get("extra_args") or [])),
-             # 皮肤白名单补丁，拼进 -cp 最前面（launch.py 里保证顺序）
-             "classpath_prefix": auth_mod.texture_patch_jar(self.settings["game_dir"])})
+                           + (self.manifest.get("jvm", {}).get("extra_args") or []))})
 
         self.emit("phase", {"phase": "launching", "text": "正在启动游戏…"})
         si = None

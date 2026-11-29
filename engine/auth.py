@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import json
-import hashlib
 import os
 import time
 import urllib.error
@@ -119,64 +118,6 @@ def yggdrasil_args(manifest: dict | None) -> list[str]:
         return []
     return [f"-Dminecraft.api.session.host={api}/sessionserver",
             f"-Dminecraft.api.services.host={_SERVICES_HOST}"]
-
-
-# ── 皮肤域名白名单补丁 ────────────────────────────────────────
-# authlib 的 TextureUrlChecker 把 ALLOWED_DOMAINS 硬编码成
-# [".minecraft.net", ".mojang.com"]，我们的皮肤地址（www.cogcraft.top）会被判
-# blocked domain 直接丢掉 → 皮肤全是默认款。authlib-injector 靠本地代理 +
-# 改写解决，我们改成打一个只含这一个类的 jar，插在 -cp **最前面**覆盖同名类。
-# 实测：补丁在最前 → 放行；不挂 / 排在 authlib 之后 → 仍拦（顺序是生效条件）。
-# 走 classpath 而非 -Xbootclasspath：同一个 classloader，不用操心包可见性。
-_TEXTURE_PATCH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "authlib", "texture-patch.jar")
-
-
-# 补丁类是从 authlib 6.0.54 的字节码改出来的，客户端一升级就对不上。
-# 只在这个 sha1 上挂补丁，对不上就不挂：皮肤退回默认款，游戏照常能玩。
-_AUTHLIB_SHA1 = "de8bc95660e1b2fe8793fd427a7a10dcec5b3ea7"
-
-
-def _authlib_jar_in(game_dir: str | None) -> str | None:
-    """客户端 libraries 里的 com.mojang:authlib jar；找不到返回 None。"""
-    if not game_dir:
-        return None
-    root = os.path.join(game_dir, "libraries", "com", "mojang", "authlib")
-    if not os.path.isdir(root):
-        return None
-    for ver in sorted(os.listdir(root)):
-        p = os.path.join(root, ver, f"authlib-{ver}.jar")
-        if os.path.isfile(p):
-            return p
-    return None
-
-
-def texture_patch_jar(game_dir: str | None = None) -> str | None:
-    """皮肤白名单补丁 jar 的绝对路径；不适用则返回 None。
-
-    传了 game_dir 就顺带校验客户端 authlib 的版本指纹 —— 版本不认识时不挂补丁，
-    宁可皮肤是默认款，也不要拿错版本的类去覆盖。
-    """
-    p = os.path.abspath(_TEXTURE_PATCH)
-    if not os.path.isfile(p):
-        return None
-    if game_dir:
-        src = _authlib_jar_in(game_dir)
-        if not src:
-            return None
-        try:
-            h = hashlib.sha1()
-            with open(src, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-            if h.hexdigest() != _AUTHLIB_SHA1:
-                return None
-        except Exception:
-            return None
-    return p
-
-
 
 
 def _request_once(method: str, url: str, payload: dict | None, token: str | None,

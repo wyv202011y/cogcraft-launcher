@@ -27,13 +27,7 @@
   },
   "auth": {
     "_说明": "认证服地址从清单下发，改地址不用发新版启动器。启动器只存 token，不存密码。",
-    "api": "https://cogcraft.top/auth",
-    "injector": {
-      "_说明": "authlib-injector 的下载地址与校验值；版本升级只改这里。",
-      "url": "https://cogcraft.top/client/authlib-injector.jar",
-      "sha256": "填校验值",
-      "version": "1.2.8"
-    }
+    "api": "https://cogcraft.top/auth"
   },
   "jvm": {
     "extra_args": [

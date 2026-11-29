@@ -21,6 +21,7 @@ from __future__ import annotations
 import http.client
 import os
 import random
+import shutil
 import socket
 import ssl
 import subprocess
@@ -30,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 UA = "cogcraft-launcher/1.0"
@@ -326,7 +328,8 @@ def _drop_conn(scheme: str, host: str, port: int) -> None:
 
 
 def _http_get_stream(url: str, timeout: float, chunk: int, sink,
-                     redirects: int = 4, insecure: bool = False) -> int:
+                     redirects: int = 4, insecure: bool = False,
+                     extra_headers: dict | None = None) -> int:
     """用可复用连接流式 GET，把数据喂给 sink(bytes)。返回字节数。
 
     只做最朴素的实现：不走代理、不自动解压，够用且可预测。
@@ -342,12 +345,15 @@ def _http_get_stream(url: str, timeout: float, chunk: int, sink,
 
     conn = _pooled_conn(scheme, host, port, timeout, insecure)
     try:
-        conn.request("GET", path, headers={
+        hdrs = {
             "User-Agent": UA,
             "Accept": "*/*",
             "Accept-Encoding": "identity",
             "Connection": "keep-alive",
-        })
+        }
+        if extra_headers:
+            hdrs.update(extra_headers)
+        conn.request("GET", path, headers=hdrs)
         r = conn.getresponse()
         if r.status in (301, 302, 303, 307, 308) and redirects > 0:
             loc = r.getheader("Location")
@@ -357,8 +363,10 @@ def _http_get_stream(url: str, timeout: float, chunk: int, sink,
                     loc = scheme + ":" + loc
                 elif loc.startswith("/"):
                     loc = f"{scheme}://{host}{loc}"
+                # extra_headers 必须带着走：Range 分块遇到 302 时丢了 Range
+                # 就会把整个文件下下来，白费流量还把拼接搞坏。
                 return _http_get_stream(loc, timeout, chunk, sink,
-                                        redirects - 1, insecure)
+                                        redirects - 1, insecure, extra_headers)
         if r.status not in (200, 206):
             body = r.read(512)
             # 连接上的错误响应读完后连接仍可用，但 4xx/5xx 后保险起见丢弃
@@ -603,6 +611,125 @@ def _get_conditional(url: str, timeout: float = 20.0, etag: str = "",
             if i < retries - 1:
                 _sleep_before_retry(i, e, 1.0)
     raise IOError(f"请求失败 {url}: {last}") from last
+
+
+# ────────── 单文件 Range 分块下载 ──────────
+# 第三方 CDN（cdn.modrinth.com 等）按连接限速：单连接只有 30~80 KB/s。
+# 把同一个文件切成 N 块并发去拿，实测 8 块 231 KB/s、16 块 480 KB/s、
+# 32 块 950 KB/s，几乎线性。所以「多线程」必须落到单文件这一层才治本：
+# 首次安装有几百个文件，文件级并发已经能吃满；但增量更新往往只剩几个大包，
+# 文件级并发开不出来，每个连接都被限在几十 KB/s，一个 60MB 的包能磨几分钟。
+_RANGE_PROBE: dict[str, bool] = {}      # 按 host 缓存探测结果，一个源只探一次
+
+
+class RangeUnsupported(Exception):
+    pass
+
+
+def supports_ranges(url: str, timeout: float = 20.0) -> bool:
+    """这个源是否支持 Range 分块。
+
+    判断依据：带 Range: bytes=0-0 后只回来 1 字节说明支持（206）；
+    回来更多说明 Range 被忽略（200 直接扔整个文件），那就不能拆。
+    """
+    u = urlsplit(normalize_url(url))
+    key = f"{u.scheme}://{u.netloc}"
+    if key in _RANGE_PROBE:
+        return _RANGE_PROBE[key]
+
+    class _Stop(Exception):
+        pass
+
+    got = [0]
+
+    def sink(b):
+        got[0] += len(b)
+        raise _Stop
+
+    ok = False
+    try:
+        _http_get_stream(url, timeout, 4096, sink,
+                         extra_headers={"Range": "bytes=0-0"})
+    except _Stop:
+        ok = got[0] == 1
+    except Exception:
+        ok = False
+    _RANGE_PROBE[key] = ok
+    return ok
+
+
+def _fetch_range(url: str, start: int, end: int, dest: str,
+                 timeout: float, chunk: int, insecure: bool) -> int:
+    n = 0
+    with open(dest, "wb") as f:
+        def sink(b):
+            nonlocal n
+            f.write(b)
+            n += len(b)
+
+        _http_get_stream(url, timeout, chunk, sink, insecure=insecure,
+                         extra_headers={"Range": f"bytes={start}-{end}"})
+    return n
+
+
+def download_ranges(url: str, dest: str, total: int, parts: int = 16,
+                    timeout: float = 120.0, chunk: int = 1 << 18,
+                    insecure: bool = False) -> int:
+    """单文件按 Range 切块并发下，按序拼接后原子替换。
+
+    任何一块失败就整体抛错并清掉分片，由调用方回退单线程 ——
+    宁可慢一轮，也不要拼出一个 sha1 不过的文件。
+    """
+    prefer_ipv4()
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    parts = max(1, min(parts, max(1, total // (1 << 20))))   # 每块至少 1MB
+    if parts == 1:
+        return _download_to(url, dest, timeout, 3, chunk, None,
+                            False, insecure)
+
+    seg = total // parts
+    jobs = []
+    for i in range(parts):
+        s = i * seg
+        e = total - 1 if i == parts - 1 else (i + 1) * seg - 1
+        jobs.append((s, e, f"{dest}.r{i}"))
+
+    errs: list[Exception] = []
+    lock = threading.Lock()
+
+    def work(job):
+        s, e, p = job
+        try:
+            n = _fetch_range(url, s, e, p, timeout, chunk, insecure)
+            if n != e - s + 1:
+                raise IOError(f"分片长度不符：拿到 {n}，应为 {e - s + 1}")
+        except Exception as ex:
+            with lock:
+                errs.append(ex)
+
+    with ThreadPoolExecutor(max_workers=parts) as ex:
+        list(ex.map(work, jobs))
+
+    if errs:
+        for _s, _e, p in jobs:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        raise errs[0]
+
+    tmp = dest + ".part"
+    with open(tmp, "wb") as out:
+        for _s, _e, p in jobs:
+            with open(p, "rb") as f:
+                shutil.copyfileobj(f, out)
+    for _s, _e, p in jobs:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    os.replace(tmp, dest)
+    return total
 
 
 def download_to(url: str, dest: str, timeout: float = 120.0, retries: int = 3,

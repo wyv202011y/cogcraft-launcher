@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -56,6 +57,58 @@ BASE_INSTALL_BYTES = 1200 * 1024 * 1024
 
 class PipelineError(Exception):
     pass
+
+
+# ── 下载前测速选源 ──
+# 目的：每次下载前先摸一遍各个源的快慢，然后**只用最快的那个**去下，
+# 而不是像以前那样「主源失败才轮到备用源」。原因是清单里同一批文件
+# 常有多个源（cdn.modrinth.com / mod.mcimirror.top / 家用镜像…），
+# 哪个快完全取决于玩家所在网络，写死顺序必然有人吃慢的那一头。
+_PROBE_BYTES = 256 * 1024     # 每个源采 256 KB 就够判断量级
+_PROBE_MAX_SEC = 5.0          # 单个源最多等 5 秒，避免测速本身变成等待
+_SPLIT_MIN = 4 << 20          # 小于 4MB 不拆块：握手开销大于收益
+_SPLIT_CONN_BUDGET = 64       # 分块总连接预算，别把玩家家用路由器打爆
+
+
+class _ProbeDone(Exception):
+    """采样够了，主动掐断 —— 测速只读前 256 KB，不能把整包下下来。"""
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlsplit(url).netloc or "").lower()
+    except Exception:
+        return ""
+
+
+def probe_host(url: str, budget: int = _PROBE_BYTES,
+               max_sec: float = _PROBE_MAX_SEC) -> float:
+    """采样测出这个源的吞吐（字节/秒）。0.0 表示连不上或太慢。
+
+    必须复用 net._http_get_stream：它和真实下载是同一条实现
+    （IPv4 优先、连接池、跟随 302、同一 TLS 上下文），否则测出来的
+    快慢和实际下载对不上。典型例子 mod.mcimirror.top 会 302 回
+    cdn.modrinth.com —— 跟随重定向后测到的正是玩家真实会吃到的速度。
+    """
+    import net
+    got = [0]
+    t0 = time.time()
+
+    def sink(b):
+        got[0] += len(b)
+        if got[0] >= budget or time.time() - t0 >= max_sec:
+            raise _ProbeDone
+
+    try:
+        net._http_get_stream(url, timeout=max_sec, chunk=1 << 15, sink=sink)
+    except _ProbeDone:
+        pass
+    except Exception:
+        return 0.0
+    dt = time.time() - t0
+    if got[0] <= 0 or dt <= 0:
+        return 0.0
+    return got[0] / dt
 
 
 def _download(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
@@ -407,28 +460,88 @@ class Pipeline:
                        f"全部就绪（{len(plan['ready'])} 个文件已校验）")
             return
 
-        self._emit(Step.FILES, 0.03,
-                   f"需下载 {total} 个文件 · {nbytes / 1048576:.0f} MB")
         done_n = [0]
         got_b = [0]
         lock = threading.Lock()
         errors: list[str] = []
 
+        # ── 先测速，再下 ──
+        # 按 host 取样，不按文件：354 个文件其实只有 5 个 host，
+        # 逐个文件测等于把整包又下了一遍。
+        # 取样优先用主 url：mirror 是兜底地址，可能已经指向不存在的文件
+        # （实测清单里就有 mirror 指到自家站但 404 的），拿它当样本会把
+        # 一个本来正常的源测成「连不上」。
+        samples: dict[str, tuple[int, str]] = {}
+        for f in plan["download"]:
+            h = _host_of(f["url"])
+            size = int(f.get("size") or 0)
+            if h and (h not in samples or size > samples[h][0]):
+                samples[h] = (size, f["url"])
+        for f in plan["download"]:
+            if not f.get("mirror"):
+                continue
+            h = _host_of(f["mirror"])
+            if h and h not in samples:      # 只有纯 mirror 源才用它当样本
+                samples[h] = (int(f.get("size") or 0), f["mirror"])
+
+        speeds: dict[str, float] = {}
+        # 一条消息同时讲清「要下多少」和「选了哪个源」，避免进度条 3%→2%→3% 来回跳
+        head_msg = f"需下载 {total} 个文件 · {nbytes / 1048576:.0f} MB"
+        if len(samples) > 1:      # 只有一个源就别测了，测了也没得选
+            self._emit(Step.FILES, 0.02, "正在测速，挑最快的源…")
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(8, len(samples))) as ex:
+                for h, sp in ex.map(
+                        lambda it: (it[0], probe_host(it[1][1])), samples.items()):
+                    speeds[h] = sp
+            ordered = sorted(speeds.items(), key=lambda kv: -kv[1])
+            self.log("[speed] " + " · ".join(
+                f"{h} {v / 1024:.0f}KB/s" if v >= 1024 else
+                (f"{h} {v:.0f}B/s" if v > 0 else f"{h} 连不上")
+                for h, v in ordered))
+            best_h, best_v = ordered[0]
+            head_msg += (f" · 最快源 {best_h} {best_v / 1024:.0f}KB/s"
+                         if best_v > 0 else " · 所有源都连不上")
+        self._emit(Step.FILES, 0.03, head_msg)
+
+        # 单文件拆几块：按总连接预算摊。文件多的时候文件级并发本身就吃满了
+        # （354 个文件 × 32 并发），再拆只会把连接数推到几百条；
+        # 文件少的时候（增量更新）才需要靠拆块把单个文件的连接堆起来。
+        big_n = sum(1 for f in plan["download"]
+                    if int(f.get("size") or 0) >= _SPLIT_MIN)
+        split_parts = max(1, min(16, _SPLIT_CONN_BUDGET // big_n)) if big_n else 1
+
         def one(f):
             self._check_cancel()
             rel = f["path"].lstrip("/").replace("/", os.sep)
             dest = os.path.join(self.game_dir, rel)
-            # 主地址失败就试备用地址（mirror）。
-            # 现实场景：cdn.modrinth.com 在国内经常连不上或极慢，
-            # 备用地址可以是挂在香港服务器上的镜像，只在必要时吃我们的带宽。
+            # 候选源按刚才实测的快慢排序，快的压前面。
+            # 以前是「主源失败才试 mirror」，但只要主源是慢而不断的那种，
+            # 就永远轮不到 mirror —— 这正是「同步模组」卡一小时的原因。
             urls = [f["url"]]
             if f.get("mirror"):
                 urls.append(f["mirror"])
+            if speeds:
+                urls.sort(key=lambda u: -speeds.get(_host_of(u), -1.0))
             last_err = None
-            expect_zero = int(f.get("size") or 0) == 0
+            fsize = int(f.get("size") or 0)
+            expect_zero = fsize == 0
+
+            def fetch_one(u):
+                """按需用 Range 分块；分块出问题立刻回退单线程，别卡死整个包。"""
+                if split_parts > 1 and fsize >= _SPLIT_MIN:
+                    import net
+                    if net.supports_ranges(u):
+                        try:
+                            net.download_ranges(u, dest, fsize, parts=split_parts)
+                            return
+                        except Exception as ex:
+                            self.log(f"[split] {f['path']} 分块失败回退单线程：{ex}")
+                _download(u, dest, allow_empty=expect_zero)
+
             for u in urls:
                 try:
-                    _download(u, dest, allow_empty=expect_zero)
+                    fetch_one(u)
                     with lock:
                         done_n[0] += 1
                         got_b[0] += int(f.get("size") or 0)
@@ -444,11 +557,15 @@ class Pipeline:
 
         # 分源限流，不是一刀切 5。
         # 自家站（cogcraft.top）的 limit_conn perip 是 8，守 5 留 3 条余量给
-        # 「重试/换备用地址」，避免自己把自己顶到 429 —— 那 444 个小文件才 9 MB，
+        # 「重试/换备用地址」，避免自己把自己顶到 429 —— 那 444 个小文件才 8.6 MB，
         # 并发只为省往返延迟。
-        # 第三方 CDN 完全不受这个限制，但**单连接被限速**：实测 cdn.modrinth.com
-        # 单线程 36 KB/s，8 并发 278 KB/s，16 并发 478 KB/s（16/16 无 429）。
-        # 而清单里 208 个 mod 共 801 MB 全在 modrinth —— 一刀切 5 并发是主要瓶颈。
+        # 第三方 CDN 完全不受这个限制，但**单连接被限速**，实测 cdn.modrinth.com：
+        #   1 并发 36 KB/s · 8 → 278 · 16 → 478 · 32 → 757 · 64 → 1474 KB/s
+        # 全是 200 无 429，几乎线性放大（说明是每连接限速，不是出口带宽）。
+        # 而清单里 241 个大文件共 891.5 MB 全在这些国外 CDN —— 一刀切 5 并发
+        # 就是「同步模组与配置」那一步要等一小时的主因。
+        # 取 32：891.5 MB 约 20 分钟。不再往上是因为玩家侧是家用 NAT，
+        # 64 条并发连接对路由器不友好，且 modrinth 是公益 CDN，别单 IP 压太狠。
         def _own_host(item):
             return "cogcraft.top" in (item.get("url") or "")
 
@@ -456,7 +573,7 @@ class Pipeline:
         ext = [f for f in plan["download"] if not _own_host(f)]
         # 量大的一头先跑，自家小文件收尾（避免小文件先占满 limit_conn 再等大文件）
         if ext:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
                 list(ex.map(one, ext))
         if own:
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:

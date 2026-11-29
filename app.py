@@ -1186,11 +1186,14 @@ class Api:
              "user_type": "mojang",
              "max_memory_mb": rec["xmx_mb"],
              "server_address": addr or "",
-             # javaagent 必须排在前面：-javaagent 要生效，authlib-injector
-             # 需在其他 JVM 参数之前完成类转换注入（顺序敏感，别往后挪）。
-             "extra_jvm": (auth_mod.javaagent_args(self.manifest, appdata_dir())
+             # 认证地址靠 authlib 自带的 minecraft.api.* 开关传给游戏进程，
+             # 不再用 -javaagent（macOS 上任何 javaagent 都会弄坏 JVM 的
+             # 平台编码，详见 engine/auth.py 顶部那段）。参数顺序不敏感。
+             "extra_jvm": (auth_mod.yggdrasil_args(self.manifest)
                            + rec["jvm_args"]
-                           + (self.manifest.get("jvm", {}).get("extra_args") or []))})
+                           + (self.manifest.get("jvm", {}).get("extra_args") or [])),
+             # 皮肤白名单补丁，拼进 -cp 最前面（launch.py 里保证顺序）
+             "classpath_prefix": auth_mod.texture_patch_jar(self.settings["game_dir"])})
 
         self.emit("phase", {"phase": "launching", "text": "正在启动游戏…"})
         si = None

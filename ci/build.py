@@ -87,8 +87,9 @@ def main() -> None:
         "--add-data", f"ui{SEP}ui",
         "--add-data", f"engine{SEP}engine",
         "--add-data", f"runtime{SEP}runtime",
-        # authlib-injector.jar：外置登录的 javaagent，缺了它连不上 online-mode 的服
-        # （auth.py 的 authlib_jar() 按 engine 上推两级找 authlib/ 目录）
+        # authlib/：外置登录的两件配套（都不走 javaagent）
+        #   texture-patch.jar —— 皮肤域名白名单补丁，靠 -cp 最前覆盖生效
+        #   （auth.py 的 texture_patch_jar() 按 engine 上推两级找 authlib/ 目录）
         "--add-data", f"authlib{SEP}authlib",
         "--add-data", f"manifest.example.json{SEP}.",
         # 下载走 urllib，根证书必须和 requests 同源（certifi 的 cacert.pem）。

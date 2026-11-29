@@ -164,6 +164,11 @@ def build_command(game_dir, neoforge_id, java_exe, opts):
 
     lib_root = os.path.join(game_dir, "libraries")
     cp_entries = []
+    # classpath_prefix（皮肤白名单补丁）必须排在最前：同名类按 classpath 顺序
+    # 先到先得，排在 authlib-<ver>.jar 后面就完全失效（实测过两种顺序）。
+    _prefix = opts.get("classpath_prefix")
+    if _prefix:
+        cp_entries.append(_prefix)
     for lib in merged["libraries"]:
         if not rule_allows(lib.get("rules"), osn, features):
             continue

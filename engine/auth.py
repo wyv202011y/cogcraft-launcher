@@ -14,8 +14,8 @@
 """
 from __future__ import annotations
 
-import base64
 import json
+import hashlib
 import os
 import time
 import urllib.error
@@ -69,142 +69,113 @@ def api_base(manifest: dict | None) -> str:
     return DEFAULT_API.rstrip("/")
 
 
-# ── authlib-injector 注入（外置登录的必需一环）───────────────
-# 为什么绕不开：MC 客户端内嵌的 com.mojang.authlib 把 sessionserver 地址
-# **写死在字节码里**（https://sessionserver.mojang.com/session/minecraft/join），
-# 不是配置项。玩家拿我们的 accessToken 去连服时，客户端仍然会去问 Mojang，
-# 而我们服务端的 hasJoined 是在自己认证服上 —— 两边对不上，连接被拒。
+# ── 外置登录：走 authlib 自带的官方开关，不用 javaagent ──────────
+# MC 客户端内嵌的 com.mojang.authlib 把 sessionserver 地址**写死在字节码里**
+# （https://sessionserver.mojang.com/session/minecraft/join），不是配置项。
+# 社区通行做法是 authlib-injector 拿 -javaagent 在类加载时改写这些常量。
 #
-# authlib-injector 用 javaagent 在类加载时把这些字符串常量改写成我们的地址
-# （它 jar 里就是 LdcTransformUnit + com.mojang.authlib.yggdrasil.* 的转换单元）。
-# HMCL 之类的「第三方皮肤站登录」也是同一个东西，只是它们把下载和拼参数做掉了。
-#
-# jar 随启动器包分发（authlib/authlib-injector.jar），API_ROOT 直接复用
-# 清单里的 auth.api —— 与登录走同一个地址，不引入第二套配置。
-_AUTHLIB_JAR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "authlib", "authlib-injector.jar")
-
-
-def authlib_jar() -> str | None:
-    """随包携带的 authlib-injector.jar 绝对路径；没有则返回 None。"""
-    p = os.path.abspath(_AUTHLIB_JAR)
-    return p if os.path.isfile(p) else None
-
-
-# ── 元数据预取：macOS 秒退的唯一解 ───────────────────────
-# 实测（2026-11-29，玩家 macOS 真机）：点了「进入游戏」立刻退出、退出码 1，
-# game-stderr.log 里是——
-#   [authlib-injector] [ERROR] An exception has occurred, exiting
+# 但这条路在 macOS 上会把 JVM 弄坏，实测（2026-11-29，玩家 M 系 MacBook Air）：
 #   java.lang.InternalError: platform encoding not initialized
 #       at java.base/java.net.Inet4AddressImpl.lookupAllHostAddr(Native Method)
 #       at moe.yushi.authlibinjector.AuthlibInjector.fetchAPIMetadata(...)
 #       at moe.yushi.authlibinjector.Premain.premain(...)
+# 逐项排除后确认**与 authlib-injector 无关**：
+#   - 换成一个 premain 里只 println 的空 agent，照崩；
+#   - -Xshare:off 无用；去掉 -Djava.net.preferIPv4Stack 无用；
+#   - 同样参数不带 agent，host/dns 全部正常；
+#   - 挂上 agent 后连 InetAddress.getLocalHost() 都抛同一个 InternalError。
+# 即：这份 JRE（Temurin 21.0.13+9）上只要出现 -javaagent，native 层的平台编码
+# 就停在 jni_util.c 的 NO_ENCODING_YET（System.c 的 PUTPROP 是纯 native，照常把
+# sun.jnu.encoding 写成 UTF-8，所以属性看着正常、行为全坏），之后任何一次域名
+# 解析都炸。JVM 内部时序问题，启动器层面改不了。
 #
-# 因果链：agent 的 premain 比游戏主体早得多，JVM 那时还没把平台编码初始化完
-# （JDK 内部 jni_util.c 里 fastEncoding 仍是 NO_ENCODING_YET），
-# 而 authlib-injector 一进 premain 就 HTTPS 请求我们的认证服 → 第一件需要
-# 做的事就是把域名 "www.cogcraft.top" 转成 C 字符串 → 直接抛 InternalError
-# → JVM 以退出码 1 终止，游戏连 log4j 都没起来，所以只剩一句「退出码 1」。
-# 本机（Linux + OpenJDK 21 + 同一个 jar）同样参数一切正常，只有 macOS 撞。
+# 所以改用 authlib 自己就支持的开关（javap 出来的字节码证据）：
+#   YggdrasilAuthenticationService.determineEnvironment()
+#     = EnvironmentParser.getEnvironmentFromProperties().orElse(YggdrasilEnvironment.PROD)
+# 而 getEnvironmentFromProperties 读两个系统属性：
+#   minecraft.api.session.host / minecraft.api.services.host
+# **两个必须同时给**，只给一个会静默回落 Mojang（本机实测过）。
 #
-# 解法（jar 自己支持的开关，见 javap 出来的 fetchAPIMetadata 字节码）：
-# 传入 -Dauthlibinjector.yggdrasil.prefetched=<Base64(UTF-8 元数据 JSON)>，
-# 它会走 "Prefetched metadata detected" 分支、**完全不发那次 HTTP 请求**。
-# 响应体改由启动器用 Python 取（Python 没这个病），顺带好处是启动不再依赖网络。
-_PREFETCH_TTL = 7 * 86400      # 元数据一周内复用（只有公钥/皮肤域变了才需重拉）
-_PREFETCH_TIMEOUT = 6.0
+# 路径能对上是因为我们的认证服就是按 yggdrasil 规范实现的：
+#   authlib 请求 {sessionHost}/session/minecraft/{join,hasJoined,profile/<uuid>}
+#   服务端是  /auth/sessionserver/session/minecraft/{join,hasJoined,profile/<uuid>}
+# 所以 sessionHost 取 {api}/sessionserver。
+#
+# servicesHost 仍然指向官方：客户端启动时会 GET {servicesHost}/publickeys 取
+# Mojang 签名公钥（验签用），这个我们没实现，交给官方最稳。副作用是按名字查
+# 玩家档案也走官方、查不到自家玩家，只影响「点名字看资料」这类功能，
+# 皮肤和登录都不走它。
+_SERVICES_HOST = "https://api.minecraftservices.com"
 
 
-def _fetch_meta(base: str) -> bytes | None:
-    """取认证服 API Root 的元数据（GET <base>/）。
+def yggdrasil_args(manifest: dict | None) -> list[str]:
+    """生成让 authlib 走我们认证服的 -D 参数（拿不到地址就返回空）。
 
-    优先走 net（唯一 TLS 栈：certifi + 钥匙串证书 + 内网兜底），
-    拿不到再退回 urllib，最后返回 None —— 取不到元数据不是错误，
-    调用方会退回「让 agent 自己联网」的老行为。
+    空列表是**故意允许**的退化：地址缺失时游戏照常能起，只是连
+    online-mode=true 的服会被拒 —— 比启动器直接崩掉好。
     """
-    url = base if base.endswith("/") else base + "/"
-    try:
-        import net
-        try:
-            return net.get_bytes(url, timeout=_PREFETCH_TIMEOUT, retries=1)
-        except Exception:
-            alt = net.lan_auth_url(url)
-            if not alt:
-                raise
-            return net.get_bytes(alt, timeout=min(_PREFETCH_TIMEOUT, LAN_AUTH_TIMEOUT),
-                                 retries=1)
-    except Exception:
-        pass
-    try:
-        with urllib.request.urlopen(url, timeout=_PREFETCH_TIMEOUT, context=_tls()) as r:
-            return r.read()
-    except Exception:
-        return None
-
-
-def authlib_prefetched(manifest: dict | None, data_dir: str | None = None) -> str | None:
-    """认证服元数据的 Base64（供 -Dauthlibinjector.yggdrasil.prefetched 使用）。
-
-    有缓存就先用缓存（7 天），过期才联网重拉；重拉失败则继续用旧缓存。
-    任何异常都不许外溢 —— 这里只是「让 agent 少联网」，失败了该退回老路径，
-    不能因为认证服抽风就把启动拦下来。
-    """
-    base = api_base(manifest)
-    path = os.path.join(data_dir, "authlib-meta.json") if data_dir else None
-
-    cached: dict | None = None
-    if path and os.path.isfile(path):
-        try:
-            with open(path, encoding="utf-8") as f:
-                cached = json.load(f)
-        except Exception:
-            cached = None
-    if isinstance(cached, dict) and cached.get("url") == base and cached.get("b64"):
-        try:
-            fresh = time.time() - float(cached.get("at") or 0) < _PREFETCH_TTL
-        except (TypeError, ValueError):
-            fresh = False
-        if fresh:
-            return cached["b64"]
-
-    raw = _fetch_meta(base)
-    if raw:
-        try:
-            obj = json.loads(raw.decode("utf-8"))
-        except Exception:
-            obj = None
-        # 只认真正的元数据（必须有验签公钥）：拿到 404 页/网关错误页时宁可不传，
-        # 否则 agent 会按「预取成功」去解析一坨 HTML，报错更难懂。
-        if isinstance(obj, dict) and obj.get("signaturePublickey"):
-            enc = base64.b64encode(raw).decode("ascii")
-            if path:
-                try:
-                    tmp = path + ".tmp"
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        json.dump({"url": base, "at": time.time(), "b64": enc}, f)
-                    os.replace(tmp, path)
-                except Exception:
-                    pass
-            return enc
-    return (cached or {}).get("b64") or None
-
-
-def javaagent_args(manifest: dict | None, data_dir: str | None = None) -> list[str]:
-    """生成 JVM 的 -javaagent 参数列表（拿不到 jar 或地址就返回空）。
-
-    空列表是**故意允许**的退化：jar 缺失时游戏照常能起，只是连
-    online-mode=true 的服会被拒。与其让启动器直接崩，不如让玩家
-    还能进单机、并有机会看到「连不上」的具体原因。
-    """
-    jar = authlib_jar()
-    if not jar:
+    api = api_base(manifest)
+    if not api:
         return []
-    args = [f"-javaagent:{jar}={api_base(manifest)}"]
-    prefetched = authlib_prefetched(manifest, data_dir)
-    if prefetched:
-        args.append(f"-Dauthlibinjector.yggdrasil.prefetched={prefetched}")
-    return args
+    return [f"-Dminecraft.api.session.host={api}/sessionserver",
+            f"-Dminecraft.api.services.host={_SERVICES_HOST}"]
+
+
+# ── 皮肤域名白名单补丁 ────────────────────────────────────────
+# authlib 的 TextureUrlChecker 把 ALLOWED_DOMAINS 硬编码成
+# [".minecraft.net", ".mojang.com"]，我们的皮肤地址（www.cogcraft.top）会被判
+# blocked domain 直接丢掉 → 皮肤全是默认款。authlib-injector 靠本地代理 +
+# 改写解决，我们改成打一个只含这一个类的 jar，插在 -cp **最前面**覆盖同名类。
+# 实测：补丁在最前 → 放行；不挂 / 排在 authlib 之后 → 仍拦（顺序是生效条件）。
+# 走 classpath 而非 -Xbootclasspath：同一个 classloader，不用操心包可见性。
+_TEXTURE_PATCH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "authlib", "texture-patch.jar")
+
+
+# 补丁类是从 authlib 6.0.54 的字节码改出来的，客户端一升级就对不上。
+# 只在这个 sha1 上挂补丁，对不上就不挂：皮肤退回默认款，游戏照常能玩。
+_AUTHLIB_SHA1 = "de8bc95660e1b2fe8793fd427a7a10dcec5b3ea7"
+
+
+def _authlib_jar_in(game_dir: str | None) -> str | None:
+    """客户端 libraries 里的 com.mojang:authlib jar；找不到返回 None。"""
+    if not game_dir:
+        return None
+    root = os.path.join(game_dir, "libraries", "com", "mojang", "authlib")
+    if not os.path.isdir(root):
+        return None
+    for ver in sorted(os.listdir(root)):
+        p = os.path.join(root, ver, f"authlib-{ver}.jar")
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def texture_patch_jar(game_dir: str | None = None) -> str | None:
+    """皮肤白名单补丁 jar 的绝对路径；不适用则返回 None。
+
+    传了 game_dir 就顺带校验客户端 authlib 的版本指纹 —— 版本不认识时不挂补丁，
+    宁可皮肤是默认款，也不要拿错版本的类去覆盖。
+    """
+    p = os.path.abspath(_TEXTURE_PATCH)
+    if not os.path.isfile(p):
+        return None
+    if game_dir:
+        src = _authlib_jar_in(game_dir)
+        if not src:
+            return None
+        try:
+            h = hashlib.sha1()
+            with open(src, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            if h.hexdigest() != _AUTHLIB_SHA1:
+                return None
+        except Exception:
+            return None
+    return p
+
 
 
 

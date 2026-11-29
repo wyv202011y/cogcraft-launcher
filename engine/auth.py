@@ -29,6 +29,26 @@ TIMEOUT = 15
 LAN_AUTH_TIMEOUT = 4.0      # 换内网地址那一跳只给 4 秒（与 net.LAN_TIMEOUT 对齐）
 
 
+def _tls():
+    """认证请求用的 TLS 上下文 —— 必须和清单/下载用同一套根证书。
+
+    为什么单拎出来：macOS 冻结包里的 Python **没有系统根证书**（坑的完整说明见
+    `net._make_tls` 的注释），裸 `urlopen` 默认走 `create_default_context()`，
+    在玩家机上一律 CERTIFICATE_VERIFY_FAILED。
+
+    以前认证请求只是"看起来正常"：它们都有「连不上就换内网 http 地址再试一次」
+    这一跳，明文 HTTP 不需要证书，于是被兜底掩盖了。查询绑定状态那条路径没有兜底，
+    就表现成「查询绑定状态失败」—— 服务端其实一切正常（同 token 直连
+    /auth/bind/status 实测 200、bound:true）。所有认证请求都必须显式带这个 ctx。
+    """
+    try:
+        import net
+        return net._tls_ctx()
+    except Exception:
+        import ssl
+        return ssl.create_default_context()
+
+
 class AuthError(Exception):
     """带用户可读文案的认证失败。code 是认证服返回的 error 字段。"""
 
@@ -117,7 +137,7 @@ def _fetch_meta(base: str) -> bytes | None:
     except Exception:
         pass
     try:
-        with urllib.request.urlopen(url, timeout=_PREFETCH_TIMEOUT) as r:
+        with urllib.request.urlopen(url, timeout=_PREFETCH_TIMEOUT, context=_tls()) as r:
             return r.read()
     except Exception:
         return None
@@ -188,17 +208,23 @@ def javaagent_args(manifest: dict | None, data_dir: str | None = None) -> list[s
 
 
 
-def _post_once(url: str, payload: dict | None, token: str | None,
-               timeout: float) -> tuple[int, dict | str]:
-    """发一次请求。传输层错误原样抛出，由 _post 决定要不要换内网地址再试。"""
-    data = json.dumps(payload).encode("utf-8") if payload is not None else b""
-    req = urllib.request.Request(url, data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
+def _request_once(method: str, url: str, payload: dict | None, token: str | None,
+                  timeout: float) -> tuple[int, dict | str]:
+    """发一次请求。传输层错误原样抛出，由上层决定要不要换内网地址再试。
+
+    `context=_tls()` 不是可选项：漏了它，macOS 玩家机上每一个 https 认证请求
+    都会证书验证失败（见 _tls 的说明）。
+    """
+    data = (json.dumps(payload).encode("utf-8") if payload is not None
+            else (b"" if method == "POST" else None))
+    req = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=_tls()) as r:
             raw = r.read().decode("utf-8", "replace")
             return r.status, (json.loads(raw) if raw.strip() else "")
     except urllib.error.HTTPError as e:
@@ -207,6 +233,11 @@ def _post_once(url: str, payload: dict | None, token: str | None,
             return e.code, (json.loads(raw) if raw.strip() else "")
         except json.JSONDecodeError:
             return e.code, raw
+
+
+def _post_once(url: str, payload: dict | None, token: str | None,
+               timeout: float) -> tuple[int, dict | str]:
+    return _request_once("POST", url, payload, token, timeout)
 
 
 def _post(url: str, payload: dict | None, token: str | None = None) -> tuple[int, dict | str]:
@@ -246,7 +277,7 @@ def _lan_auth_url(url: str) -> str | None:
         return None
 
 
-def _raise_for(status: int, body) -> None:
+def _raise_for(status: int, body) -> NoReturn:
     """把认证服的标准错误体转成可读文案。"""
     if isinstance(body, dict):
         msg = body.get("errorMessage") or body.get("detail") or ""
@@ -259,6 +290,29 @@ def _raise_for(status: int, body) -> None:
     if status == 403:
         raise AuthError(msg or "账号或密码不对。", code, status)
     raise AuthError(msg or f"服务器返回 {status}。", code, status)
+
+
+def get(url: str, token: str = "", timeout: float = TIMEOUT) -> dict:
+    """GET 一个认证接口，返回解析后的 JSON；非 200 抛 AuthError。
+
+    与 `_post` 共用同一套传输层：net 的根证书 + 连不上就换内网地址再试一次。
+    以前 app.py 里的「查询绑定状态」是裸 urlopen，两个保障都没有 ——
+    macOS 上证书链验不过，界面就只剩下「查询绑定状态失败」这一句，
+    而服务端明明返回 200。
+    """
+    try:
+        status, body = _request_once("GET", url, None, token or None, timeout)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        alt = _lan_auth_url(url)
+        if alt is None:
+            _raise_net(e)
+        try:
+            status, body = _request_once("GET", alt, None, token or None, LAN_AUTH_TIMEOUT)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            _raise_net(e)
+    if status != 200 or not isinstance(body, dict):
+        _raise_for(status, body)
+    return body
 
 
 # ── 对外接口 ────────────────────────────────────
@@ -318,7 +372,7 @@ def fetch_tier(base: str, access_token: str, timeout: float = 6.0) -> str | None
         req.add_header("Accept", "application/json")
         req.add_header("Authorization", f"Bearer {access_token}")
         try:
-            with urllib.request.urlopen(req, timeout=tmo) as r:
+            with urllib.request.urlopen(req, timeout=tmo, context=_tls()) as r:
                 return r.read().decode("utf-8", "replace")
         except Exception:
             return None

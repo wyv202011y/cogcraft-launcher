@@ -998,16 +998,23 @@ class Api:
             return {"ok": False, "error": "申请绑定码时出了点意外。"}
 
     def auth_bind_status(self) -> dict:
-        rec = auth_mod.load(appdata_dir())
+        # 先过一遍 ensure_valid：token 快到期/已过期时这里会顺手刷新。
+        # 以前直接用旧 token 请求，服务端回 403，界面只能显示一句
+        # 「查询绑定状态失败」，玩家以为登录掉了 —— 其实只是没刷新。
+        rec = auth_mod.ensure_valid(appdata_dir(), self.manifest)
         if not rec:
-            return {"ok": False, "error": "先登录。"}
+            return {"ok": False, "error": "登录已过期，请重新登录。", "need_login": True}
         base = auth_mod.api_base(self.manifest)
         try:
-            req = urllib.request.Request(f"{base}/bind/status", method="GET")
-            req.add_header("Authorization", f"Bearer {rec.get('access_token','')}")
-            with urllib.request.urlopen(req, timeout=12) as r:
-                return {"ok": True, **json.loads(r.read().decode() or "{}")}
-        except Exception:
+            body = auth_mod.get(f"{base}/bind/status", rec.get("access_token", ""))
+            return {"ok": True, **body}
+        except auth_mod.AuthError as e:
+            self._log(f"[auth] 查询绑定状态失败: {e.message} (status={e.status})")
+            if e.status == 403:
+                return {"ok": False, "error": "登录已过期，请重新登录。", "need_login": True}
+            return {"ok": False, "error": e.message}
+        except Exception as e:
+            self._log(f"[auth] 查询绑定状态异常: {e}")
             return {"ok": False, "error": "查询绑定状态失败。"}
 
     def set_player(self, name: str) -> dict:
@@ -1170,6 +1177,9 @@ class Api:
         cmd, _merged = build_command(
             self.settings["game_dir"], loader_id, java,
             {"player_name": cred["player_name"],
+             # 版本号以前写死在 launch.py 里是 1.0.0，服务端日志/mcsm 面板
+             # 全靠它认客户端版本，写死等于永久骗自己。
+             "launcher_version": VERSION,
              "uuid": cred["uuid"],
              "access_token": cred["access_token"],
              # 外置登录在规范里也填 mojang（见 authlib-injector 启动器技术规范）

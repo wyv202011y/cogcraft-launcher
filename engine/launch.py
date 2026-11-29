@@ -190,7 +190,7 @@ def build_command(game_dir, neoforge_id, java_exe, opts):
         "version_type": "cogcraft",
         "natives_directory": natives_dir,
         "launcher_name": "cogcraft",
-        "launcher_version": "1.0.0",
+        "launcher_version": opts.get("launcher_version") or "1.0.0",
         "game_directory": game_dir,
         "assets_root": assets_root,
         "assets_index_name": asset_index,

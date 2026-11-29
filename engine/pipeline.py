@@ -442,11 +442,25 @@ class Pipeline:
             with lock:
                 errors.append(f"{f['path']}: {last_err}")
 
-        # 并发上限 5：HK2 服务端 limit_conn perip 是 8，
-        # 留 3 条余量给「重试/换备用地址」用，避免自己把自己顶到 429。
-        # 226 个文件里 212 个是小配置文件，并发主要是省往返延迟，不是抢带宽。
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
-            list(ex.map(one, plan["download"]))
+        # 分源限流，不是一刀切 5。
+        # 自家站（cogcraft.top）的 limit_conn perip 是 8，守 5 留 3 条余量给
+        # 「重试/换备用地址」，避免自己把自己顶到 429 —— 那 444 个小文件才 9 MB，
+        # 并发只为省往返延迟。
+        # 第三方 CDN 完全不受这个限制，但**单连接被限速**：实测 cdn.modrinth.com
+        # 单线程 36 KB/s，8 并发 278 KB/s，16 并发 478 KB/s（16/16 无 429）。
+        # 而清单里 208 个 mod 共 801 MB 全在 modrinth —— 一刀切 5 并发是主要瓶颈。
+        def _own_host(item):
+            return "cogcraft.top" in (item.get("url") or "")
+
+        own = [f for f in plan["download"] if _own_host(f)]
+        ext = [f for f in plan["download"] if not _own_host(f)]
+        # 量大的一头先跑，自家小文件收尾（避免小文件先占满 limit_conn 再等大文件）
+        if ext:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                list(ex.map(one, ext))
+        if own:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+                list(ex.map(one, own))
 
         if errors:
             raise PipelineError(

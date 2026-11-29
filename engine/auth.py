@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
@@ -71,7 +72,105 @@ def authlib_jar() -> str | None:
     return p if os.path.isfile(p) else None
 
 
-def javaagent_args(manifest: dict | None) -> list[str]:
+# ── 元数据预取：macOS 秒退的唯一解 ───────────────────────
+# 实测（2026-11-29，玩家 macOS 真机）：点了「进入游戏」立刻退出、退出码 1，
+# game-stderr.log 里是——
+#   [authlib-injector] [ERROR] An exception has occurred, exiting
+#   java.lang.InternalError: platform encoding not initialized
+#       at java.base/java.net.Inet4AddressImpl.lookupAllHostAddr(Native Method)
+#       at moe.yushi.authlibinjector.AuthlibInjector.fetchAPIMetadata(...)
+#       at moe.yushi.authlibinjector.Premain.premain(...)
+#
+# 因果链：agent 的 premain 比游戏主体早得多，JVM 那时还没把平台编码初始化完
+# （JDK 内部 jni_util.c 里 fastEncoding 仍是 NO_ENCODING_YET），
+# 而 authlib-injector 一进 premain 就 HTTPS 请求我们的认证服 → 第一件需要
+# 做的事就是把域名 "www.cogcraft.top" 转成 C 字符串 → 直接抛 InternalError
+# → JVM 以退出码 1 终止，游戏连 log4j 都没起来，所以只剩一句「退出码 1」。
+# 本机（Linux + OpenJDK 21 + 同一个 jar）同样参数一切正常，只有 macOS 撞。
+#
+# 解法（jar 自己支持的开关，见 javap 出来的 fetchAPIMetadata 字节码）：
+# 传入 -Dauthlibinjector.yggdrasil.prefetched=<Base64(UTF-8 元数据 JSON)>，
+# 它会走 "Prefetched metadata detected" 分支、**完全不发那次 HTTP 请求**。
+# 响应体改由启动器用 Python 取（Python 没这个病），顺带好处是启动不再依赖网络。
+_PREFETCH_TTL = 7 * 86400      # 元数据一周内复用（只有公钥/皮肤域变了才需重拉）
+_PREFETCH_TIMEOUT = 6.0
+
+
+def _fetch_meta(base: str) -> bytes | None:
+    """取认证服 API Root 的元数据（GET <base>/）。
+
+    优先走 net（唯一 TLS 栈：certifi + 钥匙串证书 + 内网兜底），
+    拿不到再退回 urllib，最后返回 None —— 取不到元数据不是错误，
+    调用方会退回「让 agent 自己联网」的老行为。
+    """
+    url = base if base.endswith("/") else base + "/"
+    try:
+        import net
+        try:
+            return net.get_bytes(url, timeout=_PREFETCH_TIMEOUT, retries=1)
+        except Exception:
+            alt = net.lan_auth_url(url)
+            if not alt:
+                raise
+            return net.get_bytes(alt, timeout=min(_PREFETCH_TIMEOUT, LAN_AUTH_TIMEOUT),
+                                 retries=1)
+    except Exception:
+        pass
+    try:
+        with urllib.request.urlopen(url, timeout=_PREFETCH_TIMEOUT) as r:
+            return r.read()
+    except Exception:
+        return None
+
+
+def authlib_prefetched(manifest: dict | None, data_dir: str | None = None) -> str | None:
+    """认证服元数据的 Base64（供 -Dauthlibinjector.yggdrasil.prefetched 使用）。
+
+    有缓存就先用缓存（7 天），过期才联网重拉；重拉失败则继续用旧缓存。
+    任何异常都不许外溢 —— 这里只是「让 agent 少联网」，失败了该退回老路径，
+    不能因为认证服抽风就把启动拦下来。
+    """
+    base = api_base(manifest)
+    path = os.path.join(data_dir, "authlib-meta.json") if data_dir else None
+
+    cached: dict | None = None
+    if path and os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                cached = json.load(f)
+        except Exception:
+            cached = None
+    if isinstance(cached, dict) and cached.get("url") == base and cached.get("b64"):
+        try:
+            fresh = time.time() - float(cached.get("at") or 0) < _PREFETCH_TTL
+        except (TypeError, ValueError):
+            fresh = False
+        if fresh:
+            return cached["b64"]
+
+    raw = _fetch_meta(base)
+    if raw:
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            obj = None
+        # 只认真正的元数据（必须有验签公钥）：拿到 404 页/网关错误页时宁可不传，
+        # 否则 agent 会按「预取成功」去解析一坨 HTML，报错更难懂。
+        if isinstance(obj, dict) and obj.get("signaturePublickey"):
+            enc = base64.b64encode(raw).decode("ascii")
+            if path:
+                try:
+                    tmp = path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump({"url": base, "at": time.time(), "b64": enc}, f)
+                    os.replace(tmp, path)
+                except Exception:
+                    pass
+            return enc
+    return (cached or {}).get("b64") or None
+
+
+def javaagent_args(manifest: dict | None, data_dir: str | None = None) -> list[str]:
     """生成 JVM 的 -javaagent 参数列表（拿不到 jar 或地址就返回空）。
 
     空列表是**故意允许**的退化：jar 缺失时游戏照常能起，只是连
@@ -81,7 +180,11 @@ def javaagent_args(manifest: dict | None) -> list[str]:
     jar = authlib_jar()
     if not jar:
         return []
-    return [f"-javaagent:{jar}={api_base(manifest)}"]
+    args = [f"-javaagent:{jar}={api_base(manifest)}"]
+    prefetched = authlib_prefetched(manifest, data_dir)
+    if prefetched:
+        args.append(f"-Dauthlibinjector.yggdrasil.prefetched={prefetched}")
+    return args
 
 
 

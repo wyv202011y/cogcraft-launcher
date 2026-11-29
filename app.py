@@ -1178,7 +1178,7 @@ class Api:
              "server_address": addr or "",
              # javaagent 必须排在前面：-javaagent 要生效，authlib-injector
              # 需在其他 JVM 参数之前完成类转换注入（顺序敏感，别往后挪）。
-             "extra_jvm": (auth_mod.javaagent_args(self.manifest)
+             "extra_jvm": (auth_mod.javaagent_args(self.manifest, appdata_dir())
                            + rec["jvm_args"]
                            + (self.manifest.get("jvm", {}).get("extra_args") or []))})
 

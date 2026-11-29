@@ -209,7 +209,7 @@ def lan_site_url(url: str) -> str | None:
 def _has_auth_prefix(path: str) -> bool:
     """`/auth` 必须是一个**完整路径段**才算已有前缀。
 
-    坑：`"/authserver/authenticate".startswith("/auth")` 是 True，
+    坑：`"/authenticate".startswith("/auth")` 是 True，
     但它并没有 `/auth` 这一层 —— 按字面判会把前缀漏掉，内网直接 404。
     """
     return path == "/auth" or path.startswith("/auth/")
@@ -221,10 +221,12 @@ def lan_auth_url(url: str) -> str | None:
     认证服的生产形态是**合流在 modadmin 里、挂在 `/auth` 前缀下**（`app.mount("/auth", …)`，
     modadmin 监听 8899），所以：
 
-    · 公网写法 `https://cogcraft.top/auth/authserver/xxx`
-      → 内网 `http://192.168.3.40:8899/auth/authserver/xxx`（**前缀原样保留**，
+    · 公网写法 `https://cogcraft.top/auth/authenticate`
+      → 内网 `http://192.168.3.40:8899/auth/authenticate`（**前缀原样保留**，
         去掉就是 404 —— 实测无前缀直接 404）；
-    · 没有清单时的兜底 `http://127.0.0.1:8081/authserver/xxx` 少了 `/auth`，
+      2026-11-29：认证端点已按 Yggdrasil 规范收归 /auth/ 下一层，
+      原来多出的 /authserver 一层已删除。
+    · 没有清单时的兜底 `http://127.0.0.1:8081/authenticate` 少了 `/auth`，
       内网这一跳要把它补上。
     """
     try:

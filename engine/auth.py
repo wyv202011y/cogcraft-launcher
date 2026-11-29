@@ -7,10 +7,10 @@
   · 认证服地址从清单下发，改地址不用发新版启动器。
 
 服务端契约（见 auth-server 项目）：
-  POST /authserver/register   {username, password} -> {ok, name, uuid}
-  POST /authserver/authenticate {username, password} -> Yggdrasil 标准响应
-  POST /authserver/validate   {accessToken, clientToken} -> 204 / 403
-  POST /authserver/refresh    {accessToken, clientToken} -> 同 authenticate
+  POST /register   {username, password} -> {ok, name, uuid}
+  POST /authenticate {username, password} -> Yggdrasil 标准响应
+  POST /validate   {accessToken, clientToken} -> 204 / 403
+  POST /refresh    {accessToken, clientToken} -> 同 authenticate
 """
 from __future__ import annotations
 
@@ -46,6 +46,43 @@ def api_base(manifest: dict | None) -> str:
         if url:
             return url.rstrip("/")
     return DEFAULT_API.rstrip("/")
+
+
+# ── authlib-injector 注入（外置登录的必需一环）───────────────
+# 为什么绕不开：MC 客户端内嵌的 com.mojang.authlib 把 sessionserver 地址
+# **写死在字节码里**（https://sessionserver.mojang.com/session/minecraft/join），
+# 不是配置项。玩家拿我们的 accessToken 去连服时，客户端仍然会去问 Mojang，
+# 而我们服务端的 hasJoined 是在自己认证服上 —— 两边对不上，连接被拒。
+#
+# authlib-injector 用 javaagent 在类加载时把这些字符串常量改写成我们的地址
+# （它 jar 里就是 LdcTransformUnit + com.mojang.authlib.yggdrasil.* 的转换单元）。
+# HMCL 之类的「第三方皮肤站登录」也是同一个东西，只是它们把下载和拼参数做掉了。
+#
+# jar 随启动器包分发（authlib/authlib-injector.jar），API_ROOT 直接复用
+# 清单里的 auth.api —— 与登录走同一个地址，不引入第二套配置。
+_AUTHLIB_JAR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "authlib", "authlib-injector.jar")
+
+
+def authlib_jar() -> str | None:
+    """随包携带的 authlib-injector.jar 绝对路径；没有则返回 None。"""
+    p = os.path.abspath(_AUTHLIB_JAR)
+    return p if os.path.isfile(p) else None
+
+
+def javaagent_args(manifest: dict | None) -> list[str]:
+    """生成 JVM 的 -javaagent 参数列表（拿不到 jar 或地址就返回空）。
+
+    空列表是**故意允许**的退化：jar 缺失时游戏照常能起，只是连
+    online-mode=true 的服会被拒。与其让启动器直接崩，不如让玩家
+    还能进单机、并有机会看到「连不上」的具体原因。
+    """
+    jar = authlib_jar()
+    if not jar:
+        return []
+    return [f"-javaagent:{jar}={api_base(manifest)}"]
+
 
 
 def _post_once(url: str, payload: dict | None, token: str | None,
@@ -124,7 +161,7 @@ def _raise_for(status: int, body) -> None:
 # ── 对外接口 ────────────────────────────────────
 
 def register(base: str, username: str, password: str) -> dict:
-    status, body = _post(f"{base}/authserver/register",
+    status, body = _post(f"{base}/register",
                          {"username": username, "password": password})
     if status != 200:
         _raise_for(status, body)
@@ -133,7 +170,7 @@ def register(base: str, username: str, password: str) -> dict:
 
 def login(base: str, username: str, password: str) -> dict:
     """登录，返回认证服的 Yggdrasil 响应（含 accessToken / selectedProfile）。"""
-    status, body = _post(f"{base}/authserver/authenticate", {
+    status, body = _post(f"{base}/authenticate", {
         "agent": {"name": "Minecraft", "version": 1},
         "username": username,
         "password": password,
@@ -147,14 +184,14 @@ def login(base: str, username: str, password: str) -> dict:
 
 
 def validate(base: str, access_token: str, client_token: str = "") -> bool:
-    status, _ = _post(f"{base}/authserver/validate",
+    status, _ = _post(f"{base}/validate",
                       {"accessToken": access_token, "clientToken": client_token})
     return status == 204
 
 
 def refresh(base: str, access_token: str, client_token: str = "") -> dict | None:
     """刷新 token。旧 token 会在服务端立即失效，所以失败就是真失败。"""
-    status, body = _post(f"{base}/authserver/refresh",
+    status, body = _post(f"{base}/refresh",
                          {"accessToken": access_token, "clientToken": client_token})
     if status != 200 or not isinstance(body, dict):
         return None

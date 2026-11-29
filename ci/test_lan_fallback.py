@@ -74,7 +74,7 @@ class H(BaseHTTPRequestHandler):
             payload = json.loads(raw or b"{}")
         except Exception:
             payload = {}
-        if "/authserver/authenticate" in self.path:
+        if "/auth/authenticate" in self.path:
             # 密码写错 → 认证服正常回话 403，用来验证「绝不偷偷改道」
             if payload.get("password") == "wrongpass":
                 self._send(403, json.dumps({"error": "ForbiddenOperationException",
@@ -84,7 +84,7 @@ class H(BaseHTTPRequestHandler):
                 "accessToken": "tok-lan", "clientToken": "ctok",
                 "selectedProfile": {"name": "cryolite", "id": "0" * 32},
             }).encode())
-        elif "/authserver/validate" in self.path:
+        elif "/auth/validate" in self.path:
             self._send(204)
         else:
             self._send(404, b"{}")
@@ -117,13 +117,13 @@ check("站点：带 query 也保留",
       net.lan_site_url("https://cogcraft.top/client/manifest.json?v=2")
       == "http://192.168.3.40:25585/client/manifest.json?v=2")
 check("认证：/auth 前缀必须保留（实测去掉就 404）",
-      net.lan_auth_url("https://cogcraft.top/auth/authserver/authenticate")
-      == "http://192.168.3.40:8899/auth/authserver/authenticate",
-      net.lan_auth_url("https://cogcraft.top/auth/authserver/authenticate"))
+      net.lan_auth_url("https://cogcraft.top/auth/authenticate")
+      == "http://192.168.3.40:8899/auth/authenticate",
+      net.lan_auth_url("https://cogcraft.top/auth/authenticate"))
 check("认证：兜底的 127.0.0.1:8081 也要改道并补上 /auth",
-      net.lan_auth_url("http://127.0.0.1:8081/authserver/validate")
-      == "http://192.168.3.40:8899/auth/authserver/validate",
-      net.lan_auth_url("http://127.0.0.1:8081/authserver/validate"))
+      net.lan_auth_url("http://127.0.0.1:8081/auth/validate")
+      == "http://192.168.3.40:8899/auth/validate",
+      net.lan_auth_url("http://127.0.0.1:8081/auth/validate"))
 check("认证：非认证接口不乱改",
       net.lan_auth_url("https://www.cogcraft.top/client/manifest.json") is None)
 check("内网超时给了个短值", net.LAN_TIMEOUT <= 5.0, net.LAN_TIMEOUT)
@@ -185,24 +185,26 @@ print("\n=== ④ 登录：公网认证服不通 → 内网认证服 ===")
 # 否则 loopback 会先命中站点分支、被当成「不是认证接口」放掉。
 net._SITE_HOSTS = {"www.cogcraft.top", "cogcraft.top"}
 HITS.clear()
-status, resp = auth._post("http://127.0.0.1:%d/authserver/authenticate" % DEAD,
+status, resp = auth._post("http://127.0.0.1:%d/auth/authenticate" % DEAD,
                           {"username": "cryolite", "password": "x"})
 check("登录请求改道并拿到 token",
       status == 200 and isinstance(resp, dict) and resp.get("accessToken") == "tok-lan",
       (status, resp))
 check("内网认证服收到了 POST（带 /auth 前缀）",
-      ("POST", "/auth/authserver/authenticate") in HITS, HITS)
+      ("POST", "/auth/authenticate") in HITS, HITS)
 
 check("公网 /auth 前缀地址改道后前缀仍在",
-      auth._lan_auth_url("https://cogcraft.top/auth/authserver/authenticate")
-      == "http://127.0.0.1:%d/auth/authserver/authenticate" % PORT,
-      auth._lan_auth_url("https://cogcraft.top/auth/authserver/authenticate"))
+      auth._lan_auth_url("https://cogcraft.top/auth/authenticate")
+      == "http://127.0.0.1:%d/auth/authenticate" % PORT,
+      auth._lan_auth_url("https://cogcraft.top/auth/authenticate"))
 
 # ── ⑤ 反例：认证服回 403 时绝不能偷偷换源 ──────────
 print("\n=== ⑤ 反例：403 不许改道 ===")
 HITS.clear()
 try:
-    auth.login("http://127.0.0.1:%d" % PORT, "cryolite", "wrongpass")
+    # 2026-11-29：认证端点已收归 /auth 下一层（Yggdrasil 规范），
+    # base 也带上 /auth 前缀，与生产 manifest 里的 auth.api 写法一致
+    auth.login("http://127.0.0.1:%d/auth" % PORT, "cryolite", "wrongpass")
     check("密码错应当抛 AuthError", False)
 except auth.AuthError as e:
     check("密码错抛 AuthError 且带 403", e.status == 403, e)

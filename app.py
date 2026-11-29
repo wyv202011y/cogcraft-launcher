@@ -38,7 +38,7 @@ import auth as auth_mod  # noqa: E402  # noqa: E402
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -1166,7 +1166,11 @@ class Api:
              "user_type": "mojang",
              "max_memory_mb": rec["xmx_mb"],
              "server_address": addr or "",
-             "extra_jvm": rec["jvm_args"] + (self.manifest.get("jvm", {}).get("extra_args") or [])})
+             # javaagent 必须排在前面：-javaagent 要生效，authlib-injector
+             # 需在其他 JVM 参数之前完成类转换注入（顺序敏感，别往后挪）。
+             "extra_jvm": (auth_mod.javaagent_args(self.manifest)
+                           + rec["jvm_args"]
+                           + (self.manifest.get("jvm", {}).get("extra_args") or []))})
 
         self.emit("phase", {"phase": "launching", "text": "正在启动游戏…"})
         si = None

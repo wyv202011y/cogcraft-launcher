@@ -87,6 +87,9 @@ def main() -> None:
         "--add-data", f"ui{SEP}ui",
         "--add-data", f"engine{SEP}engine",
         "--add-data", f"runtime{SEP}runtime",
+        # authlib-injector.jar：外置登录的 javaagent，缺了它连不上 online-mode 的服
+        # （auth.py 的 authlib_jar() 按 engine 上推两级找 authlib/ 目录）
+        "--add-data", f"authlib{SEP}authlib",
         "--add-data", f"manifest.example.json{SEP}.",
         # 下载走 urllib，根证书必须和 requests 同源（certifi 的 cacert.pem）。
         # 不显式收进来，macOS 冻结包里就没有可信根证书，HTTPS 下载全崩。

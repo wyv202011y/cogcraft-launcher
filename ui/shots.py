@@ -66,6 +66,18 @@ STATES = {
       "render(Object.assign({}, S, {tier:'beta', mode:'test'}));", ""),
     "16-admin-常规模式": (
       "render(Object.assign({}, S, {tier:'admin', mode:'normal'}));", ""),
+    # 账号卡：新加的「测试权限」一行得真看一眼，别把卡片挤坏。
+    # 走 ?mock=1（浏览器预览桥）：无头环境没有 Python 桥，直调 api.* 会等 20 秒超时，
+    # renderAcctPanel 的 await 永远不返回 → 截出来是空白面板。
+    # S 也要从 mock 的 state() 里拿：页面加载时 S 是 null，只有点「开始准备」才会填。
+    "17-账号卡-admin": (
+      "MOCK_API.state().then(function(st){"
+      " S = st; S.tier = 'admin'; S.mode = 'test';"
+      " S.auth = Object.assign({}, S.auth, {logged_in:true, player_name:'cryolite',"
+      " uuid:'d119db9f6803344a877f7cf1fe885da'});"
+      " document.getElementById('acctPanel').classList.add('on');"
+      " var h = document.querySelector('.hero'); if (h) h.style.display = 'none';"
+      " renderAcctPanel(); });", "?mock=1"),
 
     # ── 首次引导 ──
     "08-引导-欢迎":   ("", "?onboard=1"),

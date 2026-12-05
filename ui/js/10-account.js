@@ -228,8 +228,19 @@ async function renderAcctPanel(){
   info.appendChild(acctEl('div', 'lab', '游戏 ID'));
   info.appendChild(acctEl('div', 'acct-id', a.player_name || ''));
   if (a.uuid) info.appendChild(acctEl('div', 'acct-uuid', a.uuid));
+  // 档位（Phase 5）：后台给了权限但客户端还没刷新时，这是唯一一眼能看出来的地方。
+  // 以前只能靠「顶栏有没有切换条」反推，很容易误判成「测试模式根本没做」。
+  const tierNow = String((S && S.tier) || 'normal').toLowerCase();
+  const tierTxt = tierNow === 'admin' ? '管理员（含测试模式）'
+                : tierNow === 'beta'  ? '测试成员'
+                : '未开通';
+  const tierBox = acctEl('div', 'acct-tier');
+  tierBox.appendChild(acctEl('div', 'lab', '测试权限'));
+  tierBox.appendChild(acctEl('div', 'v', tierTxt));
+  info.appendChild(tierBox);
   const acts = acctEl('div', 'acct-actions');
   const sw = acctEl('button', 'btn sub', '切换账号');
+  sw.title = '退出当前账号：清掉本机登录凭证，回到登录页重新输密码';
   sw.onclick = async () => {
     closeAcctPanel();
     try { await api.auth_logout(); } catch (e){}

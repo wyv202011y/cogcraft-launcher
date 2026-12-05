@@ -36,6 +36,11 @@ function handleEvent(kind, data){
   } else if (kind === 'auth') {
     // 后端补全了昵称（老凭证只有 token）：重拉一次 state 重画账号卡
     try { api.state().then(render).catch(() => {}); } catch (e) {}
+  } else if (kind === 'tier') {
+    // 档位变了（后台刚授予/收回）：重拉 state —— 切换条跟着出现或消失。
+    // 自动切进测试模式时先说一句，否则玩家会莫名其妙发现要下几百 MB。
+    if (data.auto_test) toast('已开通测试权限，自动切换到测试模式');
+    try { api.state().then(render).catch(() => {}); } catch (e) {}
   } else if (kind === 'phase') {
     const p = data.phase;
     if (p === 'launching' || p === 'running') {

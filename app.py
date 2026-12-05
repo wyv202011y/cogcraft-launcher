@@ -39,7 +39,7 @@ import auth as auth_mod  # noqa: E402  # noqa: E402
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -221,6 +221,7 @@ DEFAULT_SETTINGS = {
     "mode": "normal",         # normal | test（test 只在档位为 beta/admin 时真正生效）
     "tier": "normal",         # 账号档位，登录后从认证服拉；拉不到按 normal
     "tier_at": 0,             # 上次拉档位的时间戳，用于 TTL 内不重复问
+    "auto_test_opt_out": False,   # 玩家手动退回常规后置真：别再自动切回测试服
 }
 
 # 探活结果按地址缓存，避免每次 state() 都白等超时
@@ -364,6 +365,11 @@ class Api:
         rec = auth_mod.load(appdata_dir())
         if rec and not (rec.get("player_name") and rec.get("uuid")):
             self._run_bg(self._backfill_auth_name)
+        # 每次启动问一次档位（一次 GET，几十字节）。不这么做的话，后台刚开完
+        # 测试权限，客户端仍拿着 6 小时前的 normal，重启也看不到切换条。
+        # 拉不到只是保持原值，不影响任何流程。
+        if rec:
+            self._run_bg(self._refresh_tier_bg)
         # 走到这里说明界面已经加载、JS↔Python 桥通了 —— 这才是「这版真的能用」。
         # 上一轮如果是在自更新，接手脚本正等着这个标记来判断要不要回滚，
         # 所以必须放在界面真正起来之后写，不能放进程启动那一瞬间。
@@ -438,10 +444,20 @@ class Api:
         out["server_notice"] = ts.get("notice") or ""
         return out
 
+    def _clear_filecache(self):
+        """换资源目录后文件指纹缓存不再适用 —— 不清也不会错，但会白信一次 mtime。"""
+        self._filecache = {}
+        try:
+            if os.path.exists(self._filecache_path):
+                os.remove(self._filecache_path)
+        except Exception:
+            pass
+
     def refresh_tier(self, force: bool = False) -> str:
         """向认证服问一次档位。拉不到就保持原值，绝不阻塞任何流程。
 
-        TTL 6 小时：档位不会天天变，每次启动都问一次没必要。
+        TTL 6 小时：档位不会天天变，没必要反复问。
+        启动时走 force=True（见 _refresh_tier_bg），后台改完重启客户端即生效。
         """
         TTL = 6 * 3600
         now = time.time()
@@ -452,17 +468,50 @@ class Api:
         if not tok:
             return self.tier()
         got = auth_mod.fetch_tier(auth_mod.api_base(self.manifest), tok)
-        if got:
-            if got != self.settings.get("tier"):
-                self._log(f"[tier] {self.settings.get('tier')} → {got}")
-            self.settings["tier"] = got
-            # 档位掉了就把测试模式一起收回去，别留个进不去的状态
-            if got == "normal" and self.settings.get("mode") == "test":
+        if not got:
+            # 拉不到：保持原值，并且**不刷 tier_at** —— 记成"问过了"会让位一次
+            # 网络抖动换来 6 小时看不到新档位，那才是真坑。
+            return self.tier()
+        prev = self.tier()
+        auto = False
+        if got != prev:
+            self._log(f"[tier] {prev} → {got}")
+        self.settings["tier"] = got
+        if got == "normal":
+            # 档位掉了就把测试模式一起收回去，别留个进不去的状态；
+            # 顺便清掉「手动退回」的旧标记，否则下次重发档位会被它一直挡住。
+            if self.settings.get("mode") == "test":
                 self.settings["mode"] = "normal"
+                self._clear_filecache()
                 self._log("[tier] 档位回落 normal，测试模式已关闭")
+            self.settings["auto_test_opt_out"] = False
+        elif (prev not in ("beta", "admin")
+              and float(self.settings.get("tier_at") or 0) > 0
+              and not self.settings.get("auto_test_opt_out")):
+            # 档位**刚升上来**：直接切进测试模式（玩家在后台开完就不用再点一遍）。
+            # 只在「升」这一下切 —— 每次刷新都切会把玩家手动退回的常规又拽回测试服，
+            # 那就成了「我明明切回来了，它自己又跳过去下 465MB」。
+            # tier_at>0 才算「升」：这台机器第一次拉档位（刚装/刚登录）不擅自切，
+            # 否则新到的 beta 玩家一登录就被扔进会回档的测试服，还白下 465MB。
+            if self.settings.get("mode") != "test":
+                self.settings["mode"] = "test"
+                self._clear_filecache()
+                auto = True
+                self._log(f"[tier] 档位升到 {got}，已自动切到测试模式，"
+                          f"资源目录 {self.game_dir()}")
         self.settings["tier_at"] = now
         save_settings(self.settings)
+        if auto or got != prev:
+            # 通知界面重画：切换条要冒出来、文件计划要按新变体重算
+            self.emit("tier", {"tier": got, "mode": self.mode(), "auto_test": auto})
         return self.tier()
+
+    def _refresh_tier_bg(self):
+        """启动时问一次档位（后台，绝不影响启动）。"""
+        try:
+            self.refresh_tier(force=True)
+        except Exception as e:
+            self._log(f"[tier] 启动刷新档位失败（不影响使用）: {e}")
 
     def set_mode(self, mode: str) -> dict:
         """切 常规 / 测试 模式。normal 玩家调用会被拒绝（不是界面藏按钮，是数据层不认）。"""
@@ -472,14 +521,13 @@ class Api:
         if m == "test" and self.tier() not in ("beta", "admin"):
             raise ValueError("这个账号没有测试模式权限")
         self.settings["mode"] = m
+        if m == "normal" and self.tier() in ("beta", "admin"):
+            # 玩家自己退回常规：记住这个选择，别再让档位刷新把他拽回测试服
+            self.settings["auto_test_opt_out"] = True
+        elif m == "test":
+            self.settings["auto_test_opt_out"] = False
         save_settings(self.settings)
-        # 换目录后文件指纹缓存不再适用，清掉重算（不清也不会错，但会白信一次 mtime）
-        self._filecache = {}
-        try:
-            if os.path.exists(self._filecache_path):
-                os.remove(self._filecache_path)
-        except Exception:
-            pass
+        self._clear_filecache()
         self._log(f"[mode] 切到 {m} 模式，资源目录 {self.game_dir()}")
         return self.state()
 

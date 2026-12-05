@@ -68,10 +68,35 @@ _PROBE_BYTES = 256 * 1024     # 每个源采 256 KB 就够判断量级
 _PROBE_MAX_SEC = 5.0          # 单个源最多等 5 秒，避免测速本身变成等待
 _SPLIT_MIN = 4 << 20          # 小于 4MB 不拆块：握手开销大于收益
 _SPLIT_CONN_BUDGET = 64       # 分块总连接预算，别把玩家家用路由器打爆
+# 自适应并发：起点给窄一点的 16（链路差的玩家不至于一上来就被自己打死），
+# 然后按实测吞吐自己往上爬，最多 72 条同时在飞（家用 NAT 还能接受）。
+# 见 net.AdaptiveLimiter —— 单连接被限速的 CDN（modrinth 等）会一路爬到 cap，
+# 总带宽封顶的源会停在某个中间值，都不用我们猜。
+_CONN_START, _CONN_CAP, _CONN_FLOOR = 16, 72, 6
 
 
 class _ProbeDone(Exception):
     """采样够了，主动掐断 —— 测速只读前 256 KB，不能把整包下下来。"""
+
+
+def _fmt_rate(bps: float) -> str:
+    """速度说人话：小文件别显示 0.0 MB/s（看着像卡住）。"""
+    if bps <= 0:
+        return "0 KB/s"
+    if bps >= 1048576:
+        return f"{bps / 1048576:.1f} MB/s"
+    return f"{max(1, int(bps / 1024))} KB/s"
+
+
+def _fmt_eta(sec: float) -> str:
+    """把秒数说成人话：45 秒 / 3 分 / 12 分。"""
+    if sec <= 0 or sec != sec or sec > 86400:
+        return "—"
+    if sec < 60:
+        return f"{int(sec)} 秒"
+    if sec < 3600:
+        return f"{int(sec // 60)} 分"
+    return f"{sec / 3600:.1f} 小时"
 
 
 def _host_of(url: str) -> str:
@@ -112,11 +137,13 @@ def probe_host(url: str, budget: int = _PROBE_BYTES,
 
 
 def _download(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
-              allow_empty: bool = False, insecure: bool = False) -> int:
-    """下载到 dest。实现收敛在 net.py（IPv4 优先 + 原子写 + 退避重试）。"""
+              allow_empty: bool = False, insecure: bool = False,
+              expect_size: int | None = None) -> int:
+    """下载到 dest。实现收敛在 net.py（IPv4 优先 + 原子写 + 退避重试 + 断点续传）。"""
     import net
     return net.download_to(url, dest, timeout=timeout, retries=retries,
-                           allow_empty=allow_empty, insecure=insecure)
+                           allow_empty=allow_empty, insecure=insecure,
+                           expect_size=expect_size)
 
 
 class Pipeline:
@@ -462,6 +489,7 @@ class Pipeline:
 
         done_n = [0]
         got_b = [0]
+        t_start = [time.time()]     # 算平均速率/剩余时间用（进度的「还有多久」）
         lock = threading.Lock()
         errors: list[str] = []
 
@@ -504,6 +532,21 @@ class Pipeline:
                          if best_v > 0 else " · 所有源都连不上")
         self._emit(Step.FILES, 0.03, head_msg)
 
+        # ── 装上自适应并发闸门 ──
+        # 以前这里是写死的「外部 32 并发 / 自建站 5 并发」。问题是 32 这个数字
+        # 只在我们的测试链路上合适：cdn.modrinth.com 是按连接限速的，玩家那边
+        # 单连接可能只有 30 KB/s，32 条 = 1 MB/s，465 MB 的首次安装就是 8 分钟起，
+        # 增量更新一个大包也能磨到让人想关掉不玩了。
+        # 现在改成「起点 16，按实测吞吐自己爬，最多 72」，并在日志里留痕：
+        #   [speed] 并发 16→24（1.4 MB/s，加速）   ← 玩家把 launcher.log 发过来就看得懂
+        import net as _net
+        lim = _net.AdaptiveLimiter(
+            start=_CONN_START, cap=_CONN_CAP, floor=_CONN_FLOOR,
+            on_tune=lambda n, bps, why: self.log(
+                f"[speed] 并发 → {n}（{bps / 1048576:.2f} MB/s，{why}）"))
+        _net.set_limiter(lim)
+        lim.start()
+
         # 单文件拆几块：按总连接预算摊。文件多的时候文件级并发本身就吃满了
         # （354 个文件 × 32 并发），再拆只会把连接数推到几百条；
         # 文件少的时候（增量更新）才需要靠拆块把单个文件的连接堆起来。
@@ -543,7 +586,8 @@ class Pipeline:
                             return
                         except Exception as ex:
                             self.log(f"[split] {f['path']} 分块失败回退单线程：{ex}")
-                _download(u, dest, allow_empty=expect_zero)
+                _download(u, dest, allow_empty=expect_zero,
+                          expect_size=(fsize or None))
 
             for u in urls:
                 try:
@@ -551,9 +595,17 @@ class Pipeline:
                     with lock:
                         done_n[0] += 1
                         got_b[0] += int(f.get("size") or 0)
+                        # 进度里必须有速度和时间估计：玩家盯着「120/354 · 89 MB」
+                        # 二十分钟不动，会以为卡死了（「坐牢」有一半是这种感觉）。
+                        el = max(0.5, time.time() - t_start[0])
+                        rate = got_b[0] / el
+                        left_bytes = max(0, nbytes - got_b[0])
+                        eta = (left_bytes / rate) if rate > 0 else 0
                         self._emit(Step.FILES, 0.03 + done_n[0] / total * 0.97,
                                    f"{done_n[0]}/{total} · "
-                                   f"{got_b[0] / 1048576:.0f} MB")
+                                   f"{got_b[0] / 1048576:.0f} MB · "
+                                   f"{_fmt_rate(rate)} · "
+                                   f"剩 {_fmt_eta(eta)}")
                     return
                 except Exception as e:
                     last_err = e
@@ -578,12 +630,21 @@ class Pipeline:
         own = [f for f in plan["download"] if _own_host(f)]
         ext = [f for f in plan["download"] if not _own_host(f)]
         # 量大的一头先跑，自家小文件收尾（避免小文件先占满 limit_conn 再等大文件）
-        if ext:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
-                list(ex.map(one, ext))
-        if own:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
-                list(ex.map(one, own))
+        # 线程数只决定「有多少活能同时在排队」，真正在飞的连接数由闸门说了算，
+        # 所以这里给足（64/6），不会再出现「线程抢坑、坑又不敢开」的两头空转。
+        try:
+            if ext:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+                    list(ex.map(one, ext))
+            if own:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                    list(ex.map(one, own))
+        finally:
+            _net.set_limiter(None)
+            lim.stop()
+            st = lim.stats()
+            self.log(f"[speed] 下载结束：并发峰值 {st['peak']}，"
+                     f"当前 {st['limit']}，调档 {st['tunes']} 次")
 
         if errors:
             raise PipelineError(

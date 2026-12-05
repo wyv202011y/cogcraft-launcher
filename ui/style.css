@@ -42,7 +42,11 @@ body{
 /* ── 主区 ── */
 .main{ flex:1; display:flex; flex-direction:column; align-items:center;
   justify-content:center; position:relative; }
-.grid{ position:absolute; inset:0;
+/* 背景网格纯装饰：必须 pointer-events:none。
+   .grid 是 position:absolute（定位元素），.hero 里的版本 chip 是非定位元素 ——
+   定位元素一定画在上面，于是 4 个版本按钮点了全被 .grid 吃掉，
+   玩家看到的是「按钮点不动」。别删这行，删了就复发。 */
+.grid{ position:absolute; inset:0; pointer-events:none;
   background-image:linear-gradient(#151920 1px,transparent 1px),
                    linear-gradient(90deg,#151920 1px,transparent 1px);
   background-size:40px 40px;

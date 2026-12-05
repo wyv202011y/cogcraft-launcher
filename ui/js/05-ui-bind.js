@@ -74,20 +74,10 @@ $('playerName').oninput = (e) => {
 // ══════════ 下载详情：步骤清单 ══════════
 
 
-// ══════════ 测试模式（Phase 5）══════════
-// 切换是**后端说了算**：set_mode 会校验档位，normal 玩家就算手改 settings.json 也切不过去。
-if ($('modeSeg')){
-  $('modeSeg').onclick = async (e) => {
-    const b = e.target.closest('button');
-    if (!b) return;
-    if (busy) { toast('正在准备客户端，等它跑完再切模式'); return; }
-    try {
-      render(await api.set_mode(b.dataset.mode));
-    } catch (err) {
-      toast((err && err.message) ? err.message : '切换模式失败');
-    }
-  };
-}
+// ══════════ 测试模式（Phase 5）═════════
+// 顶栏那个「常规/测试」开关已经拆了：模式和版本本来就是一件事，4 个版本 chip
+// 点「测试·高配」= 进测试服，点「高配版」= 回常规（后端 set_variant 一步做完）。
+// 后端 set_mode 仍然留着（授权校验、脚本化调用都靠它），只是界面上不再有第二个入口。
 if ($('testStripX')){
   $('testStripX').onclick = () => {
     $('testStrip').classList.remove('show');

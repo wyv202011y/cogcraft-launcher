@@ -170,6 +170,161 @@ def _tls_ctx(insecure: bool = False) -> ssl.SSLContext:
 _IDLE_RECONNECT_SEC = 45.0
 
 
+# ──────────────── 自适应连接闸门 ────────────────
+# 第三方 CDN 是**按连接**限速的，不是按 IP 给总带宽：
+# 实测 cdn.modrinth.com 同一个 60MB 文件（2026-12，本机出口）
+#     1 并发 60 KB/s · 8 → 234 · 16 → 417 · 32 → 726 · 48 → 1181 KB/s
+# 近线性，说明死守一个「32 并发」的数字纯属自缚：慢链路能再快一倍。
+# 但也不能干脆开 128：家用路由器 NAT 表、公益 CDN 的单 IP 配额都会翻脸，
+# 而且换一个源可能真的就是总带宽封顶（加连接只会互相挤）。
+# 所以这里不写死：每 _WINDOW 秒看一窗实测吞吐，
+#   涨 > _GAIN → 并发 +step（到 cap 停）
+#   掉 > _GAIN 或吃了 429/503 → 并发减半（到 floor 停）
+# 每个玩家的链路会自己爬到合适的那一档，而不是照着我们的测试机对齐。
+_GATE = threading.local()      # 每线程的嵌套深度：重定向/重试时别重复占坑
+_LIMITER = None                # 当前这轮安装的闸门（由 pipeline 装上）
+
+
+def set_limiter(lim) -> None:
+    """装上/卸下本轮安装用的闸门（None = 不限并发，供测试和单次下载用）。"""
+    global _LIMITER
+    _LIMITER = lim
+
+
+def get_limiter():
+    return _LIMITER
+
+
+class AdaptiveLimiter:
+    """并发闸门：按实测吞吐自动加/减同时在飞的连接数。
+
+    on_tune(limit, bps, why) 每调一次档就回调一次，给 launcher.log 留痕 ——
+    「为什么这次装了 12 分钟」全靠这几行才能事后解释。
+    """
+
+    def __init__(self, start: int = 16, cap: int = 64, floor: int = 6,
+                 step: int = 8, window: float = 2.5, gain: float = 0.15,
+                 on_tune=None):
+        self._cv = threading.Condition()
+        self.limit = max(1, int(start))
+        self.cap = max(self.limit, int(cap))
+        self.floor = max(1, min(int(floor), self.limit))
+        self.step = max(1, int(step))
+        self.window = max(0.5, float(window))
+        self.gain = float(gain)
+        self.active = 0
+        self.on_tune = on_tune
+        self._bytes = 0
+        self._last_bps = 0.0
+        self._peak = self.limit
+        self._stop = False
+        self._tuner = None
+        self._tuned = 0
+        self._since_up = 0      # 距上次加并发过了几个窗口
+
+    # ── 闸门 ──
+    def acquire(self, timeout: float | None = None) -> bool:
+        with self._cv:
+            while self.active >= self.limit:
+                if not self._cv.wait(0.25 if timeout is None else timeout):
+                    if timeout is not None:
+                        return False
+            self.active += 1
+            return True
+
+    def release(self) -> None:
+        with self._cv:
+            if self.active > 0:
+                self.active -= 1
+            self._cv.notify_all()
+
+    def note_bytes(self, n: int) -> None:
+        with self._cv:
+            self._bytes += n
+
+    # ── 调档 ──
+    def start(self):
+        if self._tuner is None:
+            self._tuner = threading.Thread(target=self._tune_loop,
+                                           name="net-tuner", daemon=True)
+            self._tuner.start()
+        return self
+
+    def stop(self):
+        self._stop = True
+        with self._cv:
+            self._cv.notify_all()
+
+    def _tune_loop(self):
+        while not self._stop:
+            time.sleep(self.window)
+            if self._stop:
+                return
+            with self._cv:
+                b, self._bytes = self._bytes, 0
+                active = self.active
+            bps = b / self.window
+            prev, self._last_bps = self._last_bps, bps
+            if prev <= 0:          # 第一窗只当基线，没有可比对象
+                continue
+            if b <= 0 and active == 0:      # 没活干就不调档，别让 limit 空涨到 cap
+                continue
+            ratio = bps / prev
+            # AIMD，但要治一个死结：**并发被限住时吞吐是平的** ——
+            # 只按「涨了才加」永远加不上去，因为不试着加就根本看不到涨。
+            # 所以两条路都通向「加」：本窗没退步就加；连着两窗浮动没退步也加。
+            # 加了之后吞吐真掉下来（< 1-gain）才减半 —— 那就是这个源的带宽上限。
+            self._since_up += 1
+            new, why = self.limit, ""
+            if self.limit < self.cap and (ratio >= 1 - self.gain or self._since_up >= 2):
+                new, why = min(self.cap, self.limit + self.step), "加速"
+            elif ratio < 1 - self.gain and self.limit > self.floor:
+                new, why = max(self.floor, self.limit // 2), "回退"
+            if new != self.limit:
+                self._since_up = 0 if new > self.limit else self._since_up
+                self._set_limit(new, bps, why)
+
+    def backoff(self, why: str = "被限流") -> None:
+        """吃到 429/503：立刻砍半，不等下一个窗口。"""
+        with self._cv:
+            cur = self.limit
+        if cur > self.floor:
+            self._set_limit(max(self.floor, cur // 2), self._last_bps, why)
+
+    def _set_limit(self, n: int, bps: float, why: str) -> None:
+        with self._cv:
+            old, self.limit = self.limit, n
+            self._peak = max(self._peak, n)
+            self._tuned += 1
+            self._cv.notify_all()      # 放醒在等坑的线程
+        if self.on_tune:
+            try:
+                self.on_tune(n, bps, why)
+            except Exception:
+                pass
+
+    def stats(self) -> dict:
+        with self._cv:
+            return {"limit": self.limit, "peak": self._peak,
+                    "active": self.active, "tunes": self._tuned,
+                    "bps": self._last_bps}
+
+
+def _gate_enter() -> None:
+    d = getattr(_GATE, "depth", 0)
+    if d == 0 and _LIMITER is not None:
+        _LIMITER.acquire()
+    _GATE.depth = d + 1
+
+
+def _gate_exit() -> None:
+    d = getattr(_GATE, "depth", 1) - 1
+    _GATE.depth = d
+    if d == 0 and _LIMITER is not None:
+        _LIMITER.release()
+
+
+
 # ──────────────── 内网直连兜底（服主在家调试用）────────────────
 # 家用宽带出口通常没有 NAT 回环：在同一个局域网里访问自己的公网域名，
 # 连接会被直接拒掉。这时把 cogcraft 的地址换成本机内网 IP 再试一次。
@@ -343,6 +498,11 @@ def _http_get_stream(url: str, timeout: float, chunk: int, sink,
     if u.query:
         path += "?" + u.query
 
+    # 一个请求 = 一条连接 = 一个坑。闸门开在这儿而不是调用方，
+    # 是为了让「文件级并发」和「单文件分块」共用同一份连接预算 ——
+    # 否则 32 个 worker 各拆 3 块就是 96 条连接，谁也不知道实际在飞几条。
+    # 重定向会递归进来，靠 _GATE.depth 避免同一线程重复占坑（否则会自己等死自己）。
+    _gate_enter()
     conn = _pooled_conn(scheme, host, port, timeout, insecure)
     try:
         hdrs = {
@@ -362,29 +522,54 @@ def _http_get_stream(url: str, timeout: float, chunk: int, sink,
                 if loc.startswith("//"):
                     loc = scheme + ":" + loc
                 elif loc.startswith("/"):
-                    loc = f"{scheme}://{host}{loc}"
+                    # 用 netloc 而不是 hostname：hostname 会丢掉端口，
+                    # 302 到同主机的非标准端口（内网 8081、测试用的随机端口）就会
+                    # 打到 80/443 上，返回一个莫名其妙的 404。
+                    loc = f"{scheme}://{u.netloc}{loc}"
                 # extra_headers 必须带着走：Range 分块遇到 302 时丢了 Range
                 # 就会把整个文件下下来，白费流量还把拼接搞坏。
                 return _http_get_stream(loc, timeout, chunk, sink,
                                         redirects - 1, insecure, extra_headers)
         if r.status not in (200, 206):
             body = r.read(512)
+            # 429/503 = 对面明确说「你太急了」：立刻减半，别等下一个调档窗口
+            if r.status in (429, 503) and _LIMITER is not None:
+                try:
+                    _LIMITER.backoff(f"HTTP {r.status}")
+                except Exception:
+                    pass
             # 连接上的错误响应读完后连接仍可用，但 4xx/5xx 后保险起见丢弃
             _drop_conn(scheme, host, port)
             raise urllib.error.HTTPError(url, r.status, r.reason, r.headers,
                                          None if not body else _Wrap(body))
         n = 0
+        lim = _LIMITER
+        clen = r.getheader("Content-Length")
+        try:
+            want = int(clen) if clen and clen.strip().isdigit() else -1
+        except (TypeError, ValueError):
+            want = -1
         while True:
             b = r.read(chunk)
             if not b:
                 break
             sink(b)
             n += len(b)
+            if lim is not None:
+                lim.note_bytes(len(b))      # 喂给自适应调档的吞吐统计
+        if want >= 0 and n < want:
+            # 对面说到 600KB 实际只发了 245KB 就断：这必须当传输错误抛出去，
+            # 否则上层以为「下完了」，落到最终目录就是一个坏文件（或者被判成
+            # 大小不符从头重下 —— 断点续传就永远用不上）。
+            _drop_conn(scheme, host, port)
+            raise http.client.IncompleteRead(b"", want - n)
         _touch_conn(scheme, host, port, insecure)
         return n
     except Exception:
         _drop_conn(scheme, host, port)
         raise
+    finally:
+        _gate_exit()
 
 
 class _Wrap:
@@ -393,6 +578,9 @@ class _Wrap:
 
     def read(self, *_a):
         return self._b
+
+    def close(self):
+        pass
 _ORIG_GETADDRINFO = socket.getaddrinfo
 _IPV4_INSTALLED = False
 
@@ -732,44 +920,74 @@ def download_ranges(url: str, dest: str, total: int, parts: int = 16,
     return total
 
 
+class _BadContent(IOError):
+    """内容本身不对（0 字节 / 大小不符）：.part 不可续，必须清掉重下。
+
+    单独一个类型是为了和传输层错误分开 —— py3 里 IOError 就是 OSError 的别名，
+    光看类型分不出「对面断流了」（该续传）和「拿到的东西是错的」（该重来）。
+    """
+
+
 def download_to(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
                 chunk: int = 1 << 18, on_chunk=None,
-                allow_empty: bool = False, insecure: bool = False) -> int:
+                allow_empty: bool = False, insecure: bool = False,
+                expect_size: int | None = None) -> int:
     """下载到 dest（原子替换）。返回字节数。公网连不上时改走内网再试一次。
 
     allow_empty: 整合包里确实存在 0 字节文件（如 ModernUI/bootstrap.properties），
     默认把 0 字节当失败会把这类文件误报成下载失败。
     insecure: 跳过证书链校验（只在调用方持有内容哈希时用，见 _tls_ctx）。
+    expect_size: 清单里写的大小，给了就能断点续传 + 校验长度。
     """
     try:
         return _download_to(url, dest, timeout, retries, chunk, on_chunk,
-                            allow_empty, insecure)
+                            allow_empty, insecure, expect_size)
     except Exception as e:
         alt = lan_site_url(url)
         if not alt or not _conn_down(e):
             raise
         return _download_to(alt, dest, timeout, 1, chunk, on_chunk,
-                            allow_empty, insecure)
+                            allow_empty, insecure, expect_size)
 
 
 def _download_to(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
                  chunk: int = 1 << 18, on_chunk=None,
-                 allow_empty: bool = False, insecure: bool = False) -> int:
+                 allow_empty: bool = False, insecure: bool = False,
+                 expect_size: int | None = None) -> int:
     """下载到 dest（原子替换）。返回字节数。
 
     allow_empty: 整合包里确实存在 0 字节文件（如 ModernUI/bootstrap.properties），
     默认把 0 字节当失败会把这类文件误报成下载失败。
     insecure: 跳过证书链校验（只在调用方持有内容哈希时用，见 _tls_ctx）。
+    expect_size: 清单里写的大小。有它才能续传 —— 断在 40MB/60MB 时下一次从
+    40MB 接着要，而不是把 40MB 重新下一遍（家里宽带抖一下就要多等 5 分钟，
+    这就是「下载坐牢」的来源之一）。
     """
     prefer_ipv4()
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp = dest + ".part"
     last: Exception | None = None
 
+    # 上一次留下的 .part 能不能接着用，看两件事：知道总大小、源支持 Range。
+    # supports_ranges 按 host 缓存，一个源只探一次，不会每文件多一个往返。
+    have = 0
+    if expect_size and os.path.exists(tmp):
+        try:
+            have = os.path.getsize(tmp)
+        except OSError:
+            have = 0
+        if have <= 0 or have >= expect_size or not supports_ranges(url):
+            have = 0
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
     for i in range(retries):
         try:
             n = 0
-            with open(tmp, "wb") as f:
+            extra = {"Range": f"bytes={have}-"} if have else None
+            with open(tmp, "ab" if have else "wb") as f:
                 def sink(b):
                     nonlocal n
                     f.write(b)
@@ -778,23 +996,43 @@ def _download_to(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
                         on_chunk(len(b))
                 try:
                     total = _http_get_stream(url, timeout, chunk, sink,
-                                             insecure=insecure)
+                                             insecure=insecure,
+                                             extra_headers=extra)
                 except (http.client.HTTPException, OSError) as e:
                     # 长连接可能已被对端关掉（keep-alive 超时），重试时自然重连
                     if isinstance(e, urllib.error.HTTPError):
                         raise
                     raise
-            if n == 0 and not allow_empty:
-                raise IOError("收到 0 字节")
+            got = have + n
+            if n == 0 and not have and not allow_empty:
+                raise _BadContent("收到 0 字节")
+            if expect_size and got != expect_size:
+                # 半截文件绝不能落到最终位置：清掉 .part，下次从头来
+                raise _BadContent(f"大小不符：拿到 {got}，清单写 {expect_size}")
             os.replace(tmp, dest)
-            return n
+            return got
         except Exception as e:
             last = e
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except Exception:
-                pass
+            # 断点续传的判定：
+            #   内容不对（_BadContent）/ 永久错误（证书、404）→ .part 不可信，清掉重下
+            #   其余传输层错误（断流、超时、5xx、连接被对端关掉）→ 保留已下部分，
+            #   下一轮用 Range 从断点接着要。家里宽带抖一下不该白扔 40MB。
+            # 注意：py3 里 IOError 就是 OSError 的别名，别拿它当「内容错误」的判据。
+            resumable = not isinstance(e, _BadContent) and not _permanent(e)
+            have = 0
+            if resumable:
+                try:
+                    have = os.path.getsize(tmp)
+                except OSError:
+                    have = 0
+                if have and not supports_ranges(url):
+                    have = 0
+            if not have:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
             if _permanent(e):
                 break
             if i < retries - 1:

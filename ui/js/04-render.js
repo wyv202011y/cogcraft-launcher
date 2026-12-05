@@ -198,14 +198,8 @@ function renderMode(st){
   const mode = (st && st.mode) || 'normal';
   const canTest = (tier === 'beta' || tier === 'admin');
 
-  // ① 顶栏切换：只在 beta/admin 渲染
-  const seg = $('modeSeg');
-  if (seg){
-    seg.classList.toggle('show', canTest);
-    Array.prototype.forEach.call(seg.querySelectorAll('button'), function(b){
-      b.classList.toggle('on', b.dataset.mode === mode);
-    });
-  }
+  // ① 顶栏的「常规/测试」开关已经拆掉了 —— 模式由 4 个版本 chip 决定（见 renderVariantPick）。
+  //    这里只负责横幅和欢迎语。
 
   // ② 欢迎语：只给 admin，一行文字，不弹窗
   const wel = $('welcomeLine');
@@ -244,7 +238,14 @@ function renderVariantPick(st){
     b.onclick = async function(){
       if (busy){ toast('正在准备客户端，等它跑完再换版本'); return; }
       if (id === cur) return;
-      try { render(await api.set_variant(id)); }
+      try {
+        const st2 = await api.set_variant(id);
+        render(st2);
+        // 点完必须有反馈：chip 高亮只是颜色变了，玩家未必注意到；
+        // 测试版还要说清「换的是测试服」，别让人以为只是换了个整合包。
+        const isTest = id.indexOf('test-') === 0;
+        toast('已切到 ' + (x.name || id) + (isTest ? '（测试服）' : ''));
+      }
       catch (e){ toast((e && e.message) ? e.message : '切换版本失败'); }
     };
     box.appendChild(b);

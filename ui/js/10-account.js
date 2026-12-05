@@ -184,17 +184,19 @@ function renderAcctChip(){
   if (!chip) return;
   const a = acctAuth();
   if (!a.logged_in){ chip.hidden = true; closeAcctPanel(); return; }
-  const nm = String(a.name || '账号');
+  const nm = String(a.player_name || '账号');
   chip.innerHTML = '';
   chip.appendChild(acctEl('span', 'av', (nm[0] || '?').toUpperCase()));
   chip.appendChild(acctEl('span', '', nm));
   chip.hidden = false;
 }
 
-function openAcctPanel(){
+async function openAcctPanel(){
   const p = $('acctPanel');
   if (!p || !acctAuth().logged_in) return;
   p.classList.add('on');
+  // 面板是按 S.auth 画的；后端可能刚补全过昵称，先拉一次最新的再画
+  try { S = await api.state(); } catch (e){}
   renderAcctPanel();
 }
 
@@ -211,7 +213,7 @@ async function renderAcctPanel(){
   const a = acctAuth();
   bindStopTimers();
   const sub = $('acctHeadSub');
-  if (sub) sub.textContent = a.name || '';
+  if (sub) sub.textContent = a.player_name || '';
 
   let bind = { bound: false };
   try {
@@ -224,7 +226,7 @@ async function renderAcctPanel(){
   // 账号
   const info = acctEl('div', 'card');
   info.appendChild(acctEl('div', 'lab', '游戏 ID'));
-  info.appendChild(acctEl('div', 'acct-id', a.name || ''));
+  info.appendChild(acctEl('div', 'acct-id', a.player_name || ''));
   if (a.uuid) info.appendChild(acctEl('div', 'acct-uuid', a.uuid));
   const acts = acctEl('div', 'acct-actions');
   const sw = acctEl('button', 'btn sub', '切换账号');

@@ -372,6 +372,15 @@ def ensure_valid(appdata_dir: str, manifest: dict | None) -> dict | None:
     ctok = rec.get("client_token", "")
 
     if validate(base, token, ctok):
+        # 早期版本的启动器只把 token 落盘，没存 selectedProfile —— 于是 auth.json
+        # 里没有 player_name / uuid。这不会让登录失效（validate 照样通过），但界面
+        # 账号卡会一直空白、启动参数里的名字会退化成 "Player"，而且永远自愈不了：
+        # validate 只回 204，不带任何身份信息。
+        # 所以一旦发现字段缺失，就用 /refresh 换一次完整响应补回来（不用重新输密码）。
+        if not rec.get("player_name") or not rec.get("uuid"):
+            fresh = refresh(base, token, ctok)
+            if fresh:
+                return save(appdata_dir, base, fresh)
         return rec
 
     fresh = refresh(base, token, ctok)

@@ -92,7 +92,7 @@ function mockApi(){
                onboarded:true, game_dir:"C:\\Users\\Player\\AppData\\Roaming\\cogcraft\\client"},
     // 预览用：默认未登录（引导第 1 步才会显示登录表单）；加 ?acct=1 模拟已登录看账号胶囊
     auth: (location.search.indexOf('acct=1') >= 0)
-      ? {logged_in:true, name:"Wangyingbo", uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"}
+      ? {logged_in:true, player_name:"Wangyingbo", uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"}
       : {logged_in:false},
     modloader:{type:"neoforge", version:"21.1.264"},
     minecraft:{version:"1.21.1"},
@@ -112,13 +112,11 @@ function mockApi(){
     bootstrap: async () => clone(HWD),
     state: async () => clone(HWD),
     auth_login: async (u) => {
-      HWD.auth = {logged_in:true, name:u || "Wangyingbo",
-                   uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"};
-      return clone({ok:true, name:HWD.auth.name, uuid:HWD.auth.uuid}); },
+      HWD.auth = {logged_in:true, player_name:u || "Wangyingbo", uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"};
+      return clone({ok:true, state: HWD}); },
     auth_register: async (u) => {
-      HWD.auth = {logged_in:true, name:u || "Wangyingbo",
-                   uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"};
-      return clone({ok:true, name:HWD.auth.name, uuid:HWD.auth.uuid}); },
+      HWD.auth = {logged_in:true, player_name:u || "Wangyingbo", uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"};
+      return clone({ok:true, state: HWD}); },
     auth_logout: async () => { HWD.auth = {logged_in:false}; return clone({ok:true}); },
     copy_text: async () => ({ok:true}),
     open_url: async () => ({ok:true}),

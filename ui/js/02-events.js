@@ -33,6 +33,9 @@ function handleEvent(kind, data){
     console.error(data.detail || '');
   } else if (kind === 'bench') {
     applyBench(data);
+  } else if (kind === 'auth') {
+    // 后端补全了昵称（老凭证只有 token）：重拉一次 state 重画账号卡
+    try { api.state().then(render).catch(() => {}); } catch (e) {}
   } else if (kind === 'phase') {
     const p = data.phase;
     if (p === 'launching' || p === 'running') {

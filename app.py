@@ -359,6 +359,11 @@ class Api:
             java = None
         self.hw = hardware.detect(java)
         self._refresh_manifest_sync()
+        # 这里才拿到清单（认证服地址来自清单 auth.api），所以补昵称必须排在它后面。
+        # 丢后台：拉不到只是名字补不上，不许拖慢首屏。
+        rec = auth_mod.load(appdata_dir())
+        if rec and not (rec.get("player_name") and rec.get("uuid")):
+            self._run_bg(self._backfill_auth_name)
         # 走到这里说明界面已经加载、JS↔Python 桥通了 —— 这才是「这版真的能用」。
         # 上一轮如果是在自更新，接手脚本正等着这个标记来判断要不要回滚，
         # 所以必须放在界面真正起来之后写，不能放进程启动那一瞬间。
@@ -916,9 +921,15 @@ class Api:
         rec = auth_mod.load(appdata_dir())
         if not rec:
             return {"logged_in": False}
+        name = (rec.get("player_name") or "").strip()
+        if not name:
+            # 老凭证里没存 selectedProfile（早期启动器只落 token），界面账号卡会整个
+            # 空着 —— 玩家看到的就是「登录了但没有昵称」。先用登录时记下的 settings
+            # 顶上；真要落盘补全靠 auth.ensure_valid 里那次 refresh（启动游戏时触发）。
+            name = (self.settings.get("player_name") or "").strip()
         return {
             "logged_in": True,
-            "player_name": rec.get("player_name", ""),
+            "player_name": name,
             "uuid": rec.get("uuid", ""),
             "api": rec.get("api", ""),
             "expires_at": rec.get("expires_at", 0),
@@ -926,6 +937,38 @@ class Api:
 
     def _auth_base(self) -> str:
         return auth_mod.api_base(self.manifest)
+
+    def _backfill_auth_name(self) -> None:
+        """老凭证只有 token、没有 selectedProfile —— 账号卡会一直空着。
+
+        /validate 只回 204、不带任何身份信息，所以借一次 /refresh 把
+        player_name / uuid 补回盘上（不用让玩家重新输密码）。
+        丢后台跑：离网时失败只写日志，绝不把「补个昵称」变成启动失败。
+        """
+        rec = auth_mod.load(appdata_dir())
+        if not rec or (rec.get("player_name") and rec.get("uuid")):
+            return
+        if not self.manifest:
+            # 清单还没拉到 = 认证服地址基不住，这时发请求只会打到 127.0.0.1。
+            # bootstrap() 之后会再调一次本方法。
+            return
+        try:
+            fresh = auth_mod.ensure_valid(appdata_dir(), self.manifest)
+        except Exception as e:
+            self._log(f"[auth] 补全账号信息失败（不影响使用）: {e}")
+            return
+        if fresh and fresh.get("player_name"):
+            self._log(f"[auth] 已补全账号信息: {fresh.get('player_name')}")
+            # 设置面板的昵称框、以及「还没填过昵称」的引导页都读 settings，
+            # 空着就顺手补上（玩家自己填过的不动）
+            if not (self.settings.get("player_name") or "").strip():
+                self.settings["player_name"] = fresh["player_name"]
+                self.settings["player_name_set"] = True
+                save_settings(self.settings)
+            # 账号卡是按启动那一刻的 state 画的，补全后得让界面重画一次
+            self.emit("auth", {"changed": True})
+        else:
+            self._log("[auth] 账号信息仍是空的：token 已失效或认证服连不上")
 
     def auth_register(self, username: str, password: str) -> dict:
         """注册。成功后立刻用同组凭据登录，玩家不用再输一遍。"""

@@ -197,7 +197,7 @@ function renderWizard(){
       '<div class="wsec">确认一下</div>' +
       '<div class="wsum">' +
         '<div class="rw"><span class="k">游戏昵称</span><span class="v">' +
-          esc((st.settings || {}).player_name || '—') + '</span></div>' +
+          esc((st.settings || {}).player_name || authState.player_name || '—') + '</span></div>' +
         '<div class="rw"><span class="k">服务器</span><span class="v">' +
           (server.name || '像素工坊') + ' <em>' + (server.address || '') + '</em></span></div>' +
         '<div class="rw"><span class="k">客户端版本</span><span class="v">' +

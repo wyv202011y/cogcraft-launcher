@@ -85,6 +85,22 @@ STATES = {
       "{id:'test-full',name:'测试·高配',mods_count:138,min_ram_mb:6144,total_files:354,desc:'测试服客户端（高配）'},"
       "{id:'test-simple',name:'测试·流畅',mods_count:120,min_ram_mb:3072,total_files:331,desc:'测试服客户端（流畅）'}"
       "]; render(st); });", "?mock=1"),
+    # 赞助引导：启动满 10 次后弹一次的小卡片。
+    # 直接把 links.donate 一起喂进去 —— 卡片按它决定「支持一下」显不显示。
+    "20-赞助引导": (
+      "renderDonate({donate_prompt:true, launch_count:12,"
+      " links:{donate:'https://www.cogcraft.top/thanks.php'}});", "?mock=1"),
+    # 账号面板：注意「退出登录」这颗（以前叫「切换账号」）。
+    # 直调 openAcctPanel() 不行：它先判 S.auth.logged_in，S 还没灌进来就被挡回去，
+    # 截出来是「正在初始化」那张（和 01/08 字节数一模一样）。照 17 号的做法自己灌 S。
+    "21-账号卡-退出登录": (
+      "MOCK_API.state().then(function(st){"
+      " S = st;"
+      " S.auth = Object.assign({}, S.auth, {logged_in:true, player_name:'cryolite',"
+      " uuid:'d119db9f6803344a877f7cf1fe885da'});"
+      " document.getElementById('acctPanel').classList.add('on');"
+      " var h = document.querySelector('.hero'); if (h) h.style.display = 'none';"
+      " renderAcctPanel(); });", "?mock=1"),
     # 账号卡：新加的「测试权限」一行得真看一眼，别把卡片挤坏。
     # 走 ?mock=1（浏览器预览桥）：无头环境没有 Python 桥，直调 api.* 会等 20 秒超时，
     # renderAcctPanel 的 await 永远不返回 → 截出来是空白面板。

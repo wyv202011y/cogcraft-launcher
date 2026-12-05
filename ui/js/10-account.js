@@ -239,7 +239,9 @@ async function renderAcctPanel(){
   tierBox.appendChild(acctEl('div', 'v', tierTxt));
   info.appendChild(tierBox);
   const acts = acctEl('div', 'acct-actions');
-  const sw = acctEl('button', 'btn sub', '切换账号');
+  // 「退出登录」就是登出：清掉本机凭证、回到登录页。以前叫「切换账号」，
+  // 玩家在界面上根本找不到登出按钮（原话：好笑的是这里压根没有登出按钮）。
+  const sw = acctEl('button', 'btn sub', '退出登录');
   sw.title = '退出当前账号：清掉本机登录凭证，回到登录页重新输密码';
   sw.onclick = async () => {
     closeAcctPanel();
@@ -289,7 +291,12 @@ async function renderBindView(body){
 (function(){
   const wire = () => {
     const chip = $('acctChip');
-    if (chip) chip.onclick = () => { openAcctPanel(); };
+    // 设置面板开着时先把它关掉再开账号面板：两个都是整屏覆盖层，
+    // 后开的那个只会在下面垫着，玩家看到的是「点了没反应」。
+    if (chip) chip.onclick = () => {
+      if (typeof closePanels === 'function') closePanels('acctPanel');
+      openAcctPanel();
+    };
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);
   else wire();

@@ -222,7 +222,13 @@ DEFAULT_SETTINGS = {
     "tier": "normal",         # 账号档位，登录后从认证服拉；拉不到按 normal
     "tier_at": 0,             # 上次拉档位的时间戳，用于 TTL 内不重复问
     "auto_test_opt_out": False,   # 玩家手动退回常规后置真：别再自动切回测试服
+    # ── 赞助引导 ──
+    "launch_count": 0,        # 真正把游戏拉起来的次数（Popen 成功才算）
+    "donate_prompted": False, # 已经弹过赞助窗口：弹过一次就不再打扰
 }
+
+# 启动满这么多次之后才提赞助：前几次是「能不能玩」的阶段，说什么都像打扰。
+DONATE_AFTER_LAUNCHES = 10
 
 # 探活结果按地址缓存，避免每次 state() 都白等超时
 _PROBE_CACHE: dict[str, tuple[float, bool]] = {}
@@ -657,7 +663,46 @@ class Api:
             # 过滤放在这里而不是界面里 —— 界面拿到的东西就是可信的，JS 侧不用再猜。
             "links": {k: v for k, v in ((mf.get("links") or {}).items())
                       if isinstance(v, str) and v.strip().lower().startswith("https://")},
+            "launch_count": int(self.settings.get("launch_count") or 0),
+            # 赞助引导弹不弹由后端说了算（次数够 + 没弹过 + 清单给了 donate 地址），
+            # 界面只管照着弹一次，不在 JS 里另建一套判据。
+            "donate_prompt": self._donate_prompt(mf),
         }
+
+    def _donate_prompt(self, mf: dict | None = None) -> bool:
+        """现在要不要弹赞助引导。
+
+        三个条件缺一不可：真启动过 10 次以上、还没弹过、清单里下发了 donate 地址。
+        清单没给地址就不弹 —— 官网入口一律走清单，界面不写死 URL。
+        """
+        try:
+            if self.settings.get("donate_prompted") is True:
+                return False
+            if int(self.settings.get("launch_count") or 0) < DONATE_AFTER_LAUNCHES:
+                return False
+            m = mf if isinstance(mf, dict) else (self.manifest or {})
+            url = str(((m.get("links") or {}).get("donate") or "")).strip()
+            return url.lower().startswith("https://")
+        except Exception:
+            return False
+
+    def dismiss_donate(self) -> dict:
+        """关掉赞助窗口（点「支持」或「以后再说」都算），此后不再弹。"""
+        self.settings["donate_prompted"] = True
+        save_settings(self.settings)
+        return self.state()
+
+    def _bump_launch_count(self) -> None:
+        """启动成功才 +1（调用点是 Popen 之后）。
+
+        放在 Popen 之后是有意的：缺 Java、缺文件、参数错这些「点了立刻失败」
+        不该算玩家玩过一次，否则赞助引导会在人家还没进过游戏时就冒出来。
+        """
+        try:
+            self.settings["launch_count"] = int(self.settings.get("launch_count") or 0) + 1
+            save_settings(self.settings)
+        except Exception as e:
+            self._log(f"[count] 启动次数没记上（不影响游戏）: {e}")
 
     def _describe_safe(self, hw: dict) -> str:
         """硬件摘要绝不允许抛异常 —— 它崩了整个 bootstrap 就跟着崩。
@@ -1372,6 +1417,7 @@ class Api:
                                      stderr=subprocess.STDOUT if err_fh else subprocess.DEVNULL,
                                      startupinfo=si)
         self.emit("phase", {"phase": "running", "text": "游戏已启动"})
+        self._bump_launch_count()
 
         code = self.proc.wait()
         if err_fh:

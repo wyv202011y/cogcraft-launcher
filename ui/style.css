@@ -99,6 +99,21 @@ h1 em{ font-style:normal; color:var(--muted); font-weight:400; }
   display:flex; flex-direction:column; transform:translateY(12px);
   opacity:0; pointer-events:none; transition:opacity .18s ease, transform .18s ease; }
 .panel.on{ opacity:1; transform:none; pointer-events:auto; }
+
+/* 赞助引导（Phase 6）：居中一张小卡片，不盖满整屏 —— 这是顺带一提，
+   不是必须处理的事。层级压在所有面板之上（可能是从设置面板里弹出来的）。 */
+.dono{ position:absolute; inset:0; z-index:30; display:none;
+  align-items:center; justify-content:center; background:rgba(6,8,11,.62); }
+.dono.on{ display:flex; }
+.donocard{ width:380px; max-width:calc(100% - 48px); padding:26px 26px 20px;
+  border-radius:16px; background:#14181f; border:1px solid #242b36;
+  box-shadow:0 24px 60px rgba(0,0,0,.55); text-align:center; }
+.donocard .heart{ font-size:22px; line-height:1; color:#e05b6a; }
+.donocard h3{ margin:10px 0 8px; font-size:16px; font-weight:640; color:var(--fg); }
+.donocard p{ margin:0; font-size:12.5px; line-height:1.75; color:var(--muted2); }
+.donocard b{ color:var(--accent2); font-weight:600; font-variant-numeric:tabular-nums; }
+.donorow{ display:flex; gap:10px; margin-top:20px; }
+.donorow .btn{ flex:1; }
 .phead{ padding:20px 28px 0; display:flex; align-items:baseline; gap:12px; }
 .phead h2{ font-size:17px; font-weight:640; }
 .phead p{ font-size:11.5px; color:var(--muted); }

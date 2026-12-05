@@ -30,6 +30,7 @@ function realApi(HWD){
     set_auto_join: async () => clone(HWD),
     set_server_address: async () => clone(HWD),
     client_error: async () => ({ok:true}),
+    dismiss_donate: async () => { HWD.donate_prompt = false; return clone(HWD); },
     reset_settings: async () => clone(HWD),
     finish_onboard: async () => { (HWD.settings = HWD.settings || {}).onboarded = true;
                                   return clone(HWD); },
@@ -105,7 +106,10 @@ function mockApi(){
       skin:"https://www.cogcraft.top/skin.php",
       download:"https://www.cogcraft.top/client/",
       feedback:"https://www.cogcraft.top/feedback/"
-    }
+    },
+    // 赞助引导（Phase 6）：默认不弹（真机要看启动次数）。预览加 ?donate=1 直接看卡片
+    launch_count: location.search.indexOf('donate=1') >= 0 ? 12 : 3,
+    donate_prompt: false
   };
   const clone = (o) => JSON.parse(JSON.stringify(o));
   return {
@@ -118,6 +122,8 @@ function mockApi(){
       HWD.auth = {logged_in:true, player_name:u || "Wangyingbo", uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"};
       return clone({ok:true, state: HWD}); },
     auth_logout: async () => { HWD.auth = {logged_in:false}; return clone({ok:true}); },
+    // 赞助引导：关掉就落盘「别再来」，mock 里同步改状态才和真后端同形
+    dismiss_donate: async () => { HWD.donate_prompt = false; return clone(HWD); },
     copy_text: async () => ({ok:true}),
     open_url: async () => ({ok:true}),
     ...BIND_SHIMS,

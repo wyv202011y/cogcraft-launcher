@@ -84,7 +84,7 @@ function renderWizard(){
           '</div>' +
         '</div>' +
         '<div class="wsub" style="margin-top:18px">进游戏后用的就是这个 ID。' +
-          '<br><span style="color:#4a5260">要换人点下面的「切换账号」，换账号要重新输密码。</span></div>';
+          '<br><span style="color:#4a5260">要换人点下面的「退出登录」，换账号要重新输密码。</span></div>';
       $('wNext').textContent = '继续';
     } else {
       const isReg = authMode === 'register';

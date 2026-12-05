@@ -145,6 +145,21 @@
     </div>
   </div>
 </div>
+  <!-- 赞助引导（Phase 6）：启动满 10 次之后弹一次小卡片，点掉就不再打扰。
+       收款页地址来自清单 links.donate，界面不写死 URL；这里只是「顺带一提」，
+       所以是小卡片而不是整屏面板。 -->
+  <div class="dono" id="donate">
+    <div class="donocard" role="dialog" aria-modal="true" aria-labelledby="donateTitle">
+      <div class="heart">♥</div>
+      <h3 id="donateTitle">玩得还顺手吗？</h3>
+      <p id="donateText">这是你第 <b>10</b> 次启动。客户端、整合包和服务器都是我们自己贴钱维护的，如果它让你省了事，欢迎支持一下。</p>
+      <div class="donorow">
+        <button class="btn" id="donateGo">支持一下</button>
+        <button class="btn sub" id="donateNo">以后再说</button>
+      </div>
+    </div>
+  </div>
+
 <script src="js/00-bridge-api.js"></script>
 <script src="js/01-core.js"></script>
 <script src="js/02-events.js"></script>
@@ -157,5 +172,6 @@
 <script src="js/09-bench-install.js"></script>
 <script src="js/10-account.js"></script>
 <script src="js/11-links.js"></script>
+<script src="js/12-donate.js"></script>
 </body>
 </html>

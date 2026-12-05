@@ -44,6 +44,8 @@ function render(st){
   if (typeof renderMode === 'function') renderMode(st);
   // 版本选择（4 个变体一排）：和顶栏模式开关指向同一份 set_variant / set_mode
   if (typeof renderVariantPick === 'function') renderVariantPick(st);
+  // 赞助引导（启动满 10 次弹一次）：判据在后端，这里只照着弹
+  if (typeof renderDonate === 'function') renderDonate(st);
   // 账号胶囊（10-account.js）；渲染时脚本可能还没加载完，用 typeof 兜一下
   if (typeof renderAcctChip === 'function') renderAcctChip();
   // 官网入口（11-links.js）：同上。每次 state 刷新都重画，因此改清单后重启即生效

@@ -395,6 +395,18 @@ input[type=text]:focus{ border-color:#2f4a7a; }
 .welcome.show{ display:block; }
 .welcome b{ color:var(--accent2); font-weight:600; }
 
+/* 版本选择（Phase 5）：一排 chip，当前项实心；测试项带虚线边与警告色，
+   让人一眼看出「这个版本连的是会回档的测试服」 */
+.vsel{ display:none; flex-wrap:wrap; justify-content:center; gap:8px; margin-top:16px; }
+.vsel.show{ display:flex; }
+.vsel .vc{ font:inherit; font-size:12.5px; padding:6px 14px; border-radius:999px;
+  cursor:pointer; color:var(--muted2); background:transparent;
+  border:1px solid var(--line2); transition:color .12s, border-color .12s, background .12s; }
+.vsel .vc:hover{ color:var(--fg2); border-color:var(--muted); }
+.vsel .vc.on{ background:var(--fg); color:#0f1115; border-color:transparent; font-weight:600; }
+.vsel .vc.test{ border-style:dashed; }
+.vsel .vc.test.on{ background:var(--warn); color:#1a1206; border-style:solid; }
+
 .teststrip{ display:none; align-items:center; max-width:100%;
   margin:0 0 12px; padding:5px 10px; border-radius:6px;
   background:#16222b; border:1px solid #23424f; font-size:11px; color:#8fc7d8; }

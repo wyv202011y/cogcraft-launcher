@@ -54,7 +54,11 @@ def make(settings: dict):
     a = object.__new__(L.Api)
     a.settings = copy.deepcopy(L.DEFAULT_SETTINGS)
     a.settings.update(settings)
-    a.manifest = {}
+    # mode() 现在还会检查清单里有没有 server_test 段（没有就回落 normal），
+    # 所以桩里必须给一份，否则「自动切测试模式」根本不会发生。
+    a.manifest = {"server_test": {"name": "测试服", "address": "cogcraft.top:25575"},
+                  "variants": [{"id": "full", "files": []},
+                               {"id": "test-full", "files": []}]}
     a.hw = {}
     a._filecache = {"stale": "应被清掉"}
     a._filecache_path = os.path.join(TMP, "filecache.json")

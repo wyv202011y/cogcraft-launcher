@@ -66,6 +66,25 @@ STATES = {
       "render(Object.assign({}, S, {tier:'beta', mode:'test'}));", ""),
     "16-admin-常规模式": (
       "render(Object.assign({}, S, {tier:'admin', mode:'normal'}));", ""),
+    # 主界面四个版本一排：admin 视角（normal 玩家只会拿到 public 那两个）
+    "18-主界面-四版本": (
+      "MOCK_API.state().then(function(st){"
+      " st.tier='admin'; st.mode='normal'; st.variant='full';"
+      " st.variants=["
+      "{id:'full',name:'高配版',mods_count:138,min_ram_mb:6144,total_files:354,desc:'138 个模组 · 完整视觉与体验'},"
+      "{id:'simple',name:'流畅版',mods_count:120,min_ram_mb:3072,total_files:331,desc:'120 个模组 · 关闭重负载视觉模组'},"
+      "{id:'test-full',name:'测试·高配',mods_count:138,min_ram_mb:6144,total_files:354,desc:'测试服客户端（高配）'},"
+      "{id:'test-simple',name:'测试·流畅',mods_count:120,min_ram_mb:3072,total_files:331,desc:'测试服客户端（流畅）'}"
+      "]; render(st); });", "?mock=1"),
+    "19-主界面-四版本-测试中": (
+      "MOCK_API.state().then(function(st){"
+      " st.tier='admin'; st.mode='test'; st.variant='test-full';"
+      " st.variants=["
+      "{id:'full',name:'高配版',mods_count:138,min_ram_mb:6144,total_files:354,desc:'138 个模组 · 完整视觉与体验'},"
+      "{id:'simple',name:'流畅版',mods_count:120,min_ram_mb:3072,total_files:331,desc:'120 个模组 · 关闭重负载视觉模组'},"
+      "{id:'test-full',name:'测试·高配',mods_count:138,min_ram_mb:6144,total_files:354,desc:'测试服客户端（高配）'},"
+      "{id:'test-simple',name:'测试·流畅',mods_count:120,min_ram_mb:3072,total_files:331,desc:'测试服客户端（流畅）'}"
+      "]; render(st); });", "?mock=1"),
     # 账号卡：新加的「测试权限」一行得真看一眼，别把卡片挤坏。
     # 走 ?mock=1（浏览器预览桥）：无头环境没有 Python 桥，直调 api.* 会等 20 秒超时，
     # renderAcctPanel 的 await 永远不返回 → 截出来是空白面板。

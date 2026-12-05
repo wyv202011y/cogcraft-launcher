@@ -398,10 +398,17 @@ class Api:
 
     def mode(self) -> str:
         """当前真正生效的模式。档位不够时**强制回落 normal** ——
-        不靠界面藏按钮，数据层就不认，防止手改 settings.json 混进测试服。"""
+        不靠界面藏按钮，数据层就不认，防止手改 settings.json 混进测试服。
+
+        清单里没有 `server_test` 段时同样回落 normal：那种情况下测试模式既没
+        测试服地址、也没有对齐版本的变体，切过去只会白拷贝一整套主服客户端
+        到 client-test/，还让人以为"测试服连不上"。
+        """
         want = (self.settings.get("mode") or "normal").strip().lower()
         if want == "test" and self.tier() in ("beta", "admin"):
-            return "test"
+            ts = (self.manifest or {}).get("server_test")
+            if isinstance(ts, dict) and ts:
+                return "test"
         return "normal"
 
     def game_dir(self) -> str:
@@ -415,6 +422,35 @@ class Api:
             return base
         base = base.rstrip("/\\")
         return os.path.join(os.path.dirname(base), "client-test")
+
+    def variant_family(self) -> str:
+        """玩家选的「系列」：full / simple（测试变体 id 里存的也只是系列）。"""
+        v = (self.settings.get("variant") or "").strip()
+        return v[5:] if v.startswith("test-") else v
+
+    def resolve_variant_id(self, family: str | None = None,
+                           mf: dict | None = None) -> str:
+        """把「系列」按当前模式解析成清单里真实的变体 id。
+
+        测试模式必须装 test-<系列>：它的模组版本与测试服对齐（tacz / DH /
+        cogcraft_management 三处版本不同），装主服那套进测试服是握手
+        incompatible 秒退。清单里没有对应 id（老清单、beta 变体没导出）时
+        退回系列本身 —— 宁可装主服那套，也别让界面卡在「永远装不上」。
+        """
+        fam = (family if family is not None else self.variant_family()).strip()
+        if not fam:
+            return ""
+        m = mf if mf is not None else (self.effective_manifest() or {})
+        ids = {v.get("id") for v in (m.get("variants") or []) if isinstance(v, dict)}
+        if self.mode() == "test":
+            tid = fam if fam.startswith("test-") else "test-" + fam
+            if tid in ids:
+                return tid
+        else:
+            plain = fam[5:] if fam.startswith("test-") else fam
+            if plain in ids:
+                return plain
+        return fam
 
     def effective_manifest(self) -> dict:
         """当前模式实际生效的清单。
@@ -540,9 +576,13 @@ class Api:
         bench = cached_bench if self._bench_fresh(cached_bench) else None
         auto_variant, reason = (jvm_mod.recommend_variant(hw, bench) if hw
                                 else ("full", ""))
-        variant_id = self.settings.get("variant") or auto_variant
+        # settings.variant 只存「系列」（full / simple）；真变体 id 由模式决定：
+        # 测试模式要装 test-full，它的模组版本和测试服对齐 —— 拿主服那套装进去
+        # 就是握手 incompatible 秒退。切模式因此不用重选版本。
+        family = self.variant_family() or auto_variant
+        variant_id = self.resolve_variant_id(family, mf) or auto_variant
         try:
-            rec = jvm_mod.recommend(hw, variant_id,
+            rec = jvm_mod.recommend(hw, family,
                                     self.settings.get("memory_mb"),
                                     bool(self.settings.get("prefer_zgc")))
         except Exception:
@@ -584,6 +624,7 @@ class Api:
             "hardware_text": self._describe_safe(hw),
             "variants": variants,
             "variant": variant_id,
+            "variant_family": family,
             "variant_auto": auto_variant,
             "variant_reason": reason,
             "bench": bench or {},
@@ -679,10 +720,12 @@ class Api:
                                "error": f"暂时查不到更新（{e}）"}
             self._log("[update] 检查启动器更新失败: %s" % e)
         try:
-            mf = self.manifest or {}
+            mf = self.effective_manifest() or {}
             if mf:
-                v = manifest_mod.pick_variant(mf, self.settings.get("variant"))
-                plan = manifest_mod.plan_sync(v, self.settings["game_dir"],
+                # 和真正安装时同一套口径：目录、清单、变体都按当前模式取，
+                # 否则测试模式这边报的是主服那套的数字，玩家看了只会更迷。
+                v = manifest_mod.pick_variant(mf, self.resolve_variant_id(mf=mf))
+                plan = manifest_mod.plan_sync(v, self.game_dir(),
                                               cache=self._filecache)
                 res["files"] = {
                     "changed": len(plan["download"]),
@@ -953,7 +996,26 @@ class Api:
             return {"ok": False, "error": str(e)}
 
     def set_variant(self, variant_id: str) -> dict:
-        self.settings["variant"] = variant_id
+        """选版本。四个变体都能直接选，一步到位。
+
+        test-* 顺带把模式切成 test（要档位），full/simple 顺带切回 normal ——
+        界面上「4 个版本」就是一个控件，不该要求玩家先去顶栏切模式再回来选版本。
+        """
+        vid = (variant_id or "").strip()
+        if not vid:
+            raise ValueError("缺 variant")
+        fam = vid[5:] if vid.startswith("test-") else vid
+        want_test = vid.startswith("test-")
+        if want_test and self.tier() not in ("beta", "admin"):
+            raise ValueError("这个账号没有测试版本权限")
+        self.settings["variant"] = fam
+        if want_test != (self.mode() == "test"):
+            self.settings["mode"] = "test" if want_test else "normal"
+            # 玩家显式选了常规版本 = 明确表示不要测试服，别让档位刷新又把他切回去
+            self.settings["auto_test_opt_out"] = not want_test
+            self._clear_filecache()
+            self._log(f"[variant] 选 {vid} → 模式 {self.mode()}，"
+                      f"资源目录 {self.game_dir()}")
         save_settings(self.settings)
         return self.state()
 
@@ -1210,9 +1272,14 @@ class Api:
     def _worker(self):
         try:
             java = find_java(self.settings)
+            # 必须用「当前模式」的目录与清单：测试模式要装到 client-test/、
+            # 用 server_test 段的加载器、装 test-* 那套与测试服对齐的模组版本。
+            # 之前这里传的是 settings["game_dir"] + self.manifest，导致测试模式
+            # 实际往主服目录装主服模组，进去就是握手 incompatible。
+            mf_now = self.effective_manifest()
             pipe = pipeline_mod.Pipeline(
-                self.settings["game_dir"], self.manifest,
-                self.settings.get("variant"), java,
+                self.game_dir(), mf_now,
+                self.resolve_variant_id(mf=mf_now), java,
                 progress=lambda step, pct, msg: self.emit(
                     "progress", {"step": step, "pct": pct, "text": msg,
                                  "label": pipeline_mod.STEP_LABELS.get(step, step)}),
@@ -1242,8 +1309,11 @@ class Api:
     def _launch_now(self, java: str):
         from launch import build_command
 
-        variant_id = self.settings.get("variant") or jvm_mod.recommend_variant(self.hw, self.settings.get("bench"))[0]
-        rec = jvm_mod.recommend(self.hw, variant_id,
+        # 内存/参数按「系列」算：test- 前缀只是文件集不同，内存口径一样，
+        # 传 test-full 进去会让 recommend() 认不出是哪个系列。
+        family = self.variant_family() or jvm_mod.recommend_variant(
+            self.hw, self.settings.get("bench"))[0]
+        rec = jvm_mod.recommend(self.hw, family,
                                 self.settings.get("memory_mb"),
                                 bool(self.settings.get("prefer_zgc")))
 

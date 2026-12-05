@@ -42,6 +42,8 @@ function render(st){
   S = st;
   // 测试模式（Phase 5）：档位与模式的可见性统一在这里收口
   if (typeof renderMode === 'function') renderMode(st);
+  // 版本选择（4 个变体一排）：和顶栏模式开关指向同一份 set_variant / set_mode
+  if (typeof renderVariantPick === 'function') renderVariantPick(st);
   // 账号胶囊（10-account.js）；渲染时脚本可能还没加载完，用 typeof 兜一下
   if (typeof renderAcctChip === 'function') renderAcctChip();
   // 官网入口（11-links.js）：同上。每次 state 刷新都重画，因此改清单后重启即生效
@@ -217,4 +219,33 @@ function renderMode(st){
   if (strip){
     strip.classList.toggle('show', canTest && mode === 'test' && !_testStripClosed);
   }
+}
+
+// 版本选择：一排 4 个 chip（高配 / 流畅 / 测试·高配 / 测试·流畅）。
+// st.variants 本身已按档位过滤（后端 variant_summary(mf, tier)），所以 normal
+// 玩家拿到的就俩 —— 这里不用再判档位，只给测试项加个视觉区分，别让人以为
+// 测试版和普通版一样安全。
+function renderVariantPick(st){
+  const box = $('vsel');
+  if (!box) return;
+  const list = (st && st.variants) || [];
+  const cur = (st && st.variant) || '';
+  box.innerHTML = '';
+  if (!list.length){ box.classList.remove('show'); return; }
+  list.forEach(function(x){
+    const id = String(x.id || '');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'vc' + (id === cur ? ' on' : '') + (id.indexOf('test-') === 0 ? ' test' : '');
+    b.textContent = x.name || id;
+    b.title = (x.desc || '') + (x.mods_count ? '（' + x.mods_count + ' 个模组）' : '');
+    b.onclick = async function(){
+      if (busy){ toast('正在准备客户端，等它跑完再换版本'); return; }
+      if (id === cur) return;
+      try { render(await api.set_variant(id)); }
+      catch (e){ toast((e && e.message) ? e.message : '切换版本失败'); }
+    };
+    box.appendChild(b);
+  });
+  box.classList.add('show');
 }

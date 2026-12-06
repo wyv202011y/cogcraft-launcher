@@ -28,6 +28,8 @@ function realApi(HWD){
     set_memory: async (m) => { if (HWD.memory) HWD.memory.xmx_mb = m; return clone(HWD); },
     set_player: async () => clone(HWD),
     set_auto_join: async () => clone(HWD),
+    choose_game_dir: async () => ({cancel:true}),
+    set_game_dir: async () => clone(HWD),
     set_server_address: async () => clone(HWD),
     client_error: async () => ({ok:true}),
     dismiss_donate: async () => { HWD.donate_prompt = false; return clone(HWD); },
@@ -67,8 +69,10 @@ function mockApi(){
     hardware: {
       cpu:{name:"Intel Core i5-12400F", cores:6, threads:12, mhz:4400},
       ram:{total_mb:16384, avail_mb:10000},
-      gpu:[{name:"NVIDIA GeForce GTX 1660 SUPER", vram_mb:6144}],
-      disk:{type:"SSD", free_mb:131072}, java:{bits:64, major:21}
+      gpu:[{name:"NVIDIA GeForce GTX 1660 SUPER", vram_mb:6144, discrete:true},
+           {name:"Intel(R) UHD Graphics 730", vram_mb:128, discrete:false}],
+      disk:{type:"SSD", free_mb:131072, drive:"C", count:2, multi:true,
+            model:"WDC WDS500G2B0C"}, java:{bits:64, major:21}
     },
     hardware_text: "CPU  Intel Core i5-12400F（12 线程）\n内存 16 GB（可用 9 GB）\n显卡 NVIDIA GeForce GTX 1660 SUPER (6144 MB)\n磁盘 SSD",
     variants: [
@@ -90,7 +94,10 @@ function mockApi(){
     manifest_error:null, offline:false,
     java:{path:"C:\\cogcraft\\runtime\\bin\\java.exe", bundled:true},
     settings:{player_name:"Steve", auto_join:true, variant:"full", memory_mb:null,
-               onboarded:true, game_dir:"C:\\Users\\Player\\AppData\\Roaming\\cogcraft\\client"},
+               onboarded:true, game_dir:"D:\\CogCraft\\cogcraft-client"},
+    // Windows 才显示「资源位置」；截图默认按 Windows 出
+    can_choose_dir:true, game_dir_custom:true,
+    gamedir_note:"",
     // 预览用：默认未登录（引导第 1 步才会显示登录表单）；加 ?acct=1 模拟已登录看账号胶囊
     auth: (location.search.indexOf('acct=1') >= 0)
       ? {logged_in:true, player_name:"Wangyingbo", uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"}
@@ -136,6 +143,8 @@ function mockApi(){
                               return clone(HWD); },
     set_player: async () => clone(HWD),
     set_auto_join: async () => clone(HWD),
+    choose_game_dir: async () => ({cancel:true}),
+    set_game_dir: async () => clone(HWD),
     set_server_address: async () => clone(HWD),
     client_error: async () => ({ok:true}),
     reset_settings: async () => clone(HWD),

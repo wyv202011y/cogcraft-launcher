@@ -256,6 +256,25 @@ def probe_addr(addr: str, timeout: float = 1.2) -> bool:
     return ok
 
 
+# 资源目录的落点规则（玩家选的是一个普通文件夹，实际资源放在它下面的 cogcraft-client/）：
+# 已经叫 client / cogcraft-client 的目录就直接用，免得出现 client/cogcraft-client 这种套娃。
+GAME_DIR_LEAFS = ("client", "cogcraft-client")
+
+
+def target_game_dir(sel: str) -> str:
+    r"""只做字符串归一，不碰文件系统 —— 这样在 Linux/mac 上也能被测。
+
+    ⚠️ 不能用 os.path.abspath/basename 处理 Windows 路径：在 Linux 上它们不认识
+    反斜杠和盘符，会把 `D:\Games` 当成一个普通文件名。
+    """
+    s = (sel or "").strip().strip('"').strip()
+    s = s.replace("/", os.sep).replace("\\", os.sep).rstrip(os.sep)
+    if not s:
+        return ""
+    leaf = s.split(os.sep)[-1].lower()
+    return s if leaf in GAME_DIR_LEAFS else os.path.join(s, "cogcraft-client")
+
+
 def load_settings() -> dict:
     p = os.path.join(appdata_dir(), "settings.json")
     st = dict(DEFAULT_SETTINGS)
@@ -401,7 +420,7 @@ class Api:
             java = find_java(self.settings)
         except Exception:
             java = None
-        self.hw = hardware.detect(java)
+        self.hw = hardware.detect(java, data_dir=self.game_dir())
         self._refresh_manifest_sync()
         # 这里才拿到清单（认证服地址来自清单 auth.api），所以补昵称必须排在它后面。
         # 丢后台：拉不到只是名字补不上，不许拖慢首屏。
@@ -463,8 +482,10 @@ class Api:
         base = self.settings.get("game_dir") or os.path.join(appdata_dir(), "client")
         if self.mode() != "test":
             return base
-        base = base.rstrip("/\\")
-        return os.path.join(os.path.dirname(base), "client-test")
+        # 测试资源 = 同级的 <base>-test。默认 base 叫 client，结果就是老路径 client-test；
+        # 玩家自定义到 D:\Games\cogcraft-client 时，测试目录跟着变成 cogcraft-client-test，
+        # 不会再和同盘别的安装撞名。
+        return base.rstrip("/\\") + "-test"
 
     def variant_family(self) -> str:
         """玩家选的「系列」：full / simple（测试变体 id 里存的也只是系列）。"""
@@ -683,6 +704,11 @@ class Api:
             "mode": self.mode(),
             "tier": self.tier(),
             "game_dir": self.game_dir(),
+            # 只有 Windows 支持改资源位置（macOS 的资源放在 .app 里，保持老逻辑）
+            "can_choose_dir": sys.platform == "win32",
+            "game_dir_custom": os.path.abspath(
+                self.settings.get("game_dir") or os.path.join(appdata_dir(), "client")
+            ) != os.path.abspath(os.path.join(appdata_dir(), "client")),
             "update": self.update,
             "update_checking": self.update_checking,
             "server": self.server_choice(),
@@ -1251,6 +1277,102 @@ class Api:
         except Exception as e:
             self._log(f"[auth] 查询绑定状态异常: {e}")
             return {"ok": False, "error": "查询绑定状态失败。"}
+
+    # ── 资源位置：Windows 可自定义，macOS 保持老的固定位置 ──
+    def choose_game_dir(self) -> dict:
+        """弹系统目录选择框，只返回选择结果，不改任何设置。"""
+        if sys.platform != "win32":
+            return {"error": "这个版本只在 Windows 上支持改位置"}
+        if self.busy or self.proc is not None:
+            return {"error": "正在下载或游戏进行中，等结束后再改"}
+        try:
+            import webview as _wv
+        except Exception as e:
+            return {"error": f"没有可用的目录选择框：{e}"}
+        # pywebview 4.x 是 FOLDER_DIALOG，5.x 改成了 FileDialog.FOLDER
+        dlg = getattr(_wv, "FOLDER_DIALOG", None)
+        if dlg is None:
+            dlg = getattr(getattr(_wv, "FileDialog", None), "FOLDER", None)
+        if dlg is None:
+            return {"error": "当前 pywebview 版本不支持选目录"}
+        try:
+            start = os.path.dirname(self.game_dir())
+            # 初始目录必须是真实存在的，否则 pywebview 会把对话框开到「我的电脑」
+            picked = self.win.create_file_dialog(
+                dlg, directory=start if os.path.isdir(start) else "")
+        except Exception as e:
+            return {"error": f"打不开目录选择框：{e}"}
+        if not picked:
+            return {"cancel": True}
+        first = picked[0] if isinstance(picked, (list, tuple)) else picked
+        return {"dir": str(first)}
+
+    def set_game_dir(self, path: str) -> dict:
+        """把资源目录换到 path。
+
+        规则（都写在这里，界面不做判断）：
+          · 选普通文件夹 → 用它的 cogcraft-client/ 子目录，避免选到盘根/桌面直接铺一地
+          · 老目录有文件、新的是空的 → 整目录搬过去（同盘等于改名，很快；跨盘是复制）
+          · 搬不动 / 新位置已有文件 → 不搬，按新位置对齐（缺的还是重下）
+        """
+        if sys.platform != "win32":
+            return {"error": "这个版本只在 Windows 上支持改位置"}
+        if self.busy or self.proc is not None:
+            return {"error": "正在下载或游戏进行中，等结束后再改"}
+        raw = (path or "").strip().strip('"')
+        if not raw:
+            return {"error": "没选目录"}
+        target = target_game_dir(raw)
+        old = os.path.abspath(self.settings.get("game_dir") or os.path.join(appdata_dir(), "client"))
+        if os.path.abspath(target) == old:
+            return self.state()
+        try:
+            os.makedirs(target, exist_ok=True)
+            probe = os.path.join(target, ".cogcraft-write-test")
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write("ok")
+            os.remove(probe)
+        except Exception as e:
+            return {"error": f"这个位置没法写入（可能要管理员权限）：{e}"}
+        try:
+            free_gb = shutil.disk_usage(target).free // (1024 ** 3)
+        except Exception:
+            free_gb = 0
+        if free_gb and free_gb < 3:
+            return {"error": f"这个位置只剩 {free_gb} GB，完整安装需要 3~5 GB"}
+
+        note = "已换到新位置，之前没下过的文件会自动重下"
+        try:
+            has_old = os.path.isdir(old) and any(os.scandir(old))
+        except Exception:
+            has_old = False
+        if has_old:
+            try:
+                empty = not any(os.scandir(target))
+            except Exception:
+                empty = False
+            if empty:
+                try:
+                    os.rmdir(target)
+                    shutil.move(old, target)
+                    note = "已把之前下载的文件搬过来了"
+                except Exception as e:
+                    self._log(f"[gamedir] 搬移失败，改为新位置重新下载: {e}")
+                    note = "老文件没搬动（可能被占用），会在新位置重新下载"
+            else:
+                note = "新位置本来就有客户端文件，直接用这一份（老位置的文件没动，可以自己删）"
+
+        self.settings["game_dir"] = target
+        save_settings(self.settings)
+        self._log(f"[gamedir] 资源目录 → {target}（{note}）")
+        # 磁盘类型/剩余空间跟着换到新盘
+        try:
+            self.hw = hardware.detect(find_java(self.settings), data_dir=self.game_dir())
+        except Exception:
+            pass
+        st = self.state()
+        st["gamedir_note"] = note
+        return st
 
     def set_player(self, name: str) -> dict:
         self.settings["player_name"] = (name or "").strip()[:16]

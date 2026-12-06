@@ -131,7 +131,19 @@ function renderWizard(){
   if (wStep === 2){
     const hw = st.hardware || {};
     const cpu = hw.cpu || {}, ram = hw.ram || {};
-    const gpu = (hw.gpu || [])[0] || {};
+    const gpus = hw.gpu || [];
+    const gpu = gpus[0] || {};
+    // 独显优先是后端排好的（_classify_gpus），这里只负责把「独显/核显」说清楚，
+    // 免得玩家看到自己的核显型号以为没识别出独显
+    const kind = gpu.discrete === true ? '独立显卡'
+               : gpu.discrete === false ? '核显'
+               : '';
+    // 第二块卡只说是「另有核显/独显」：完整型号太长，一行放不下会折行，
+    // 玩家要看了型号去别处查也没意义。Linux/mac 没有 discrete 字段，就不提。
+    const others = gpus.slice(1);
+    const knowKind = others.some(g => g.discrete !== undefined);
+    const otherKind = !knowKind || !others.length ? ''
+                    : (others.some(g => g.discrete === true) ? '另有独显' : '另有核显');
     const disk = hw.disk || {}, java = hw.java || {};
     body.innerHTML =
       '<div class="wsec">你的电脑</div>' +
@@ -144,11 +156,17 @@ function renderWizard(){
           (ram.avail_mb ? '，可用 ' + Math.round(ram.avail_mb / 1024) + ' GB' : '') +
         '</span></div>' +
         '<div class="hwrow"><span class="k">显卡</span><span class="v">' +
-          (gpu.name || '未识别独立显卡') +
-          (gpu.vram_mb ? '（' + gpu.vram_mb + ' MB 显存）' : '') + '</span></div>' +
+          (gpu.name || '未识别') +
+          (gpu.vram_mb ? '（' + fmtRam(gpu.vram_mb) + ' 显存）' : '') +
+          (kind ? ' · ' + kind : '') +
+          (otherKind ? '<span style="color:var(--t-dim)"> · ' + otherKind +
+            (others.length > 1 ? ' 等 ' + (others.length + 1) + ' 块' : '') + '</span>' : '') +
+        '</span></div>' +
         '<div class="hwrow"><span class="k">磁盘</span><span class="v">' +
           (disk.type || '未知') +
-          (disk.free_mb ? '，剩余 ' + Math.round(disk.free_mb / 1024) + ' GB' : '') +
+          (disk.drive ? ' · ' + disk.drive + ' 盘' : '') +
+          (disk.free_mb ? '，剩 ' + Math.round(disk.free_mb / 1024) + ' GB' : '') +
+          (disk.multi ? '<span style="color:var(--t-dim)"> · 共 ' + disk.count + ' 块硬盘</span>' : '') +
         '</span></div>' +
         '<div class="hwrow"><span class="k">Java</span><span class="v">' +
           (java.major ? java.major + '（' + java.bits + ' 位）' : '未安装 · 启动器自带，不用你装') +

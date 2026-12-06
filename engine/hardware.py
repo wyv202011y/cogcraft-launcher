@@ -126,16 +126,45 @@ def _parse_vm_stat(text: str) -> int | None:
 
 
 def _win_system_info() -> dict:
-    """一次 PowerShell 拿 CPU / GPU / 磁盘类型 / 页面文件。"""
+    """一次 PowerShell 拿 CPU / GPU 列表 / 所有物理盘 / 页面文件。
+
+    ⚠️ 这里以前有两只坑，都是「单卡单盘机器上正确、玩家机器上出错」：
+      1. `Get-PhysicalDisk | Select -First 1` —— 多硬盘机器上等于抽签：游戏装在
+         NVMe 上，探到的却可能是那块 2T 机械盘，于是整台机器被判成「HDD」。
+      2. GPU 只取 WMI 的 AdapterRAM —— 32 位字段，>4GB 的卡一律报 4096，
+         而且列表顺序不保证，笔记本上核显经常排在独显前面。
+    现在改成：返回全部 GPU 和全部物理盘（含盘符），由 Python 侧挑「数据盘那块」
+    并按独显/核显分类，见 _pick_disks() / _classify_gpus()。
+    """
     ps = r"""
 $ErrorActionPreference='SilentlyContinue'
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $gpu = @(Get-CimInstance Win32_VideoController | ForEach-Object {
-  $n=$_.Name; $v=0
-  try { $v = [int64]$_.AdapterRAM } catch {}
-  [PSCustomObject]@{ name=$n; vram_mb=[int]($v/1MB) }
+  [PSCustomObject]@{ name=[string]$_.Name; ram=[int64]$_.AdapterRAM; pnp=[string]$_.PNPDeviceID }
 })
-$disk = Get-PhysicalDisk | Select-Object -First 1
+$disks = @()
+$pd = @(Get-PhysicalDisk)
+if ($pd.Count -gt 0) {
+  foreach ($d in $pd) {
+    $letters = @()
+    try {
+      $letters = @(Get-Partition -DiskNumber $d.DeviceId | Where-Object { $_.DriveLetter } |
+                   ForEach-Object { [string]$_.DriveLetter })
+    } catch {}
+    $disks += [PSCustomObject]@{
+      type=[string]$d.MediaType; bus=[string]$d.BusType; size=[int64]$d.Size;
+      model=[string]$d.FriendlyName; letters=$letters
+    }
+  }
+} else {
+  # Win7/精简系统没有 Storage 模块：只能拿到型号和接口类型，盘符映射拿不到
+  foreach ($d in @(Get-CimInstance Win32_DiskDrive)) {
+    $disks += [PSCustomObject]@{
+      type=''; bus=[string]$d.InterfaceType; size=[int64]$d.Size;
+      model=[string]$d.Model; letters=@()
+    }
+  }
+}
 $pf = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object { $_.AllocatedBaseSize })
 [PSCustomObject]@{
   cpu_name   = $cpu.Name
@@ -143,17 +172,110 @@ $pf = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object { $_.AllocatedBaseS
   cpu_threads= [int]$cpu.NumberOfLogicalProcessors
   cpu_mhz    = [int]$cpu.MaxClockSpeed
   gpus       = $gpu
-  disk_type  = $(if($disk.MediaType){[string]$disk.MediaType}else{''})
+  disks      = $disks
   pagefile_mb= $(if($pf.Count -gt 0){[int]($pf | Measure-Object -Sum).Sum}else{-1})
-} | ConvertTo-Json -Compress -Depth 4
+} | ConvertTo-Json -Compress -Depth 5
 """
-    raw = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=20.0)
+    raw = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=25.0)
     if not raw.strip():
         return {}
     try:
         return json.loads(raw.strip())
     except Exception:
         return {}
+
+
+# 独显 / 核显的判定规则。名字是唯一的可靠线索：WMI 不告诉你哪个是独显，
+# 而「有独显但报错了核显」正是玩家最容易觉得「这软件没识别对」的地方。
+_RE_DISCRETE = re.compile(
+    r"\b(rtx|gtx|geforce|quadro|tesla|titan|radeon\s+(rx|pro|vii)|firepro|instinct"
+    r"|intel\(r\)\s+arc|arc\(tm\)\s+a\d)", re.I)
+_RE_IGPU = re.compile(
+    r"intel\(r\)?\s*(hd|uhd|iris|graphics)|radeon\(tm\)\s*graphics|amd\s+radeon\s+graphics"
+    r"|radeon\s+vega\s+\d+\s+graphics|microsoft basic|llvmpipe|swiftshader", re.I)
+
+
+def _classify_gpus(gpus: list[dict]) -> list[dict]:
+    """按独显/核显分类 + 用注册表修显存，返回「独显排前面」的列表。"""
+    reg = {g["name"]: g["vram_mb"] for g in _win_gpu_vram_from_registry() if g.get("vram_mb")}
+
+    out, seen = [], set()
+    for g in gpus or []:
+        name = (g.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        vram = int(g.get("ram") or 0) // 1048576 if int(g.get("ram") or 0) > 0 else 0
+        # 注册表的 qwMemorySize 是 64 位，AdapterRAM 只有 32 位（>4GB 一律 4096）
+        real = reg.get(name)
+        if real is None:                       # 名字对不上时按前缀再试一次
+            for rn, rv in reg.items():
+                if rn and (rn in name or name in rn):
+                    real = rv
+                    break
+        if real and (not vram or real > vram):
+            vram = real
+        discrete = bool(_RE_DISCRETE.search(name))
+        if not discrete and _RE_IGPU.search(name):
+            discrete = False
+        elif not discrete and vram >= 2048:    # 名字认不出来时，按显存兜底
+            discrete = True
+        out.append({"name": name, "vram_mb": vram, "discrete": discrete,
+                    "pnp": g.get("pnp") or ""})
+    out.sort(key=lambda g: (0 if g["discrete"] else 1, -(g["vram_mb"] or 0)))
+    return out
+
+
+def _pick_disks(disks: list[dict], data_dir: str) -> dict:
+    """找出「数据目录所在的那块物理盘」，顺带把全部盘摞成一句人话。
+
+    多硬盘机器上，抽第一块盘判 SSD/HDD 等于抽签 —— 必须按盘符对到物理盘。
+    """
+    def norm(d: dict) -> str:
+        t = (d.get("type") or "").lower()
+        if "ssd" in t:
+            return "SSD"
+        if "hdd" in t:
+            return "HDD"
+        bus = (d.get("bus") or "").lower()
+        if "nvme" in bus:
+            return "SSD"
+        return ""                                   # 判断不了就说不知道，别瞎猜
+
+    # 盘符从字符串里取：os.path.splitdrive 在 Linux 上不认 "D:"，测试和跨平台都会翻车
+    m = re.match(r"^\s*([A-Za-z]):", data_dir or "")
+    drive = m.group(1).upper() if m else ""
+    live = [d for d in (disks or []) if (d.get("size") or 0) > 0]
+    for d in live:
+        letters = [str(x).rstrip(":").upper() for x in (d.get("letters") or [])]
+        if drive and drive in letters:
+            return {"type": norm(d) or "未知", "drive": drive,
+                    "model": d.get("model") or "", "count": len(live)}
+    # 走到这里说明按盘符没对上。两种能确定的情况：
+    #   · 整台机器只有一块盘 —— 那必然是它，不用猜
+    #   · 拿不到盘符映射（Win7/精简系统没有 Storage 模块）且只有一块盘
+    if len(live) == 1:
+        d = live[0]
+        return {"type": norm(d) or "未知", "drive": drive, "model": d.get("model") or "",
+                "count": 1}
+    return {"type": "未知", "drive": drive, "model": "", "count": len(live)}
+
+
+def _disk_report(sysinfo: dict, data_dir: str) -> dict:
+    """磁盘报告：类型看「数据目录所在的那块物理盘」，剩余空间看数据目录本身。
+
+    以前的实现有两处不对：类型取 `Get-PhysicalDisk | Select -First 1`（多硬盘等于抽签），
+    剩余空间取用户主目录（不等于游戏实际装的那块盘）。
+    """
+    free = _free_mb(data_dir)
+    if sys.platform == "win32":
+        info = _pick_disks(sysinfo.get("disks") or [], data_dir)
+        return {"type": info["type"], "free_mb": free, "drive": info["drive"],
+                "model": info["model"], "count": info["count"],
+                "multi": (info["count"] or 0) > 1}
+    # Linux / macOS：沿用原来的判定（根分区/唯一盘），补齐字段保持一致
+    return {"type": (sysinfo.get("disk_type") or "未知"), "free_mb": free,
+            "drive": "", "model": "", "count": 1, "multi": False}
 
 
 def _win_gpu_vram_from_registry() -> list[dict]:
@@ -312,8 +434,12 @@ def _free_mb(path: str) -> int | None:
         return None
 
 
-def detect(java_exe: str | None = None) -> dict:
-    """返回完整硬件报告。所有字段都可能为 None。"""
+def detect(java_exe: str | None = None, data_dir: str | None = None) -> dict:
+    """返回完整硬件报告。所有字段都可能为 None。
+
+    data_dir：游戏资源实际存放的目录（Windows 上玩家可以自定义）。磁盘类型和剩余
+    空间都按它算 —— 不能按用户主目录算，那可能是另一块盘。
+    """
     ram_total, ram_avail = total_memory_mb()
 
     sysinfo: dict = {}
@@ -335,11 +461,17 @@ def detect(java_exe: str | None = None) -> dict:
     gpus = sysinfo.get("gpus") or []
     # 过滤掉虚拟显卡（向日葵/Todesk/VMware/Parsec 之类会报一堆假显卡）
     junk = ("virtual", "vmware", "parsec", "sunlogin", "todesk", "meta display",
-            "basic display", "remote", "oray")
+            "basic display", "basic render", "remote", "oray", "hyper-v", "virtualbox")
     real_gpus = [g for g in gpus
                  if g.get("name") and not any(j in g["name"].lower() for j in junk)]
     if not real_gpus:
         real_gpus = gpus
+    if sys.platform == "win32":
+        # 独显优先排序 + 注册表修显存（这两件事只有 Windows 需要）
+        real_gpus = _classify_gpus(real_gpus)
+    else:
+        real_gpus = [{"name": g.get("name") or "", "vram_mb": g.get("vram_mb") or 0,
+                      "discrete": None} for g in real_gpus]
 
     return {
         "os": {"windows": "windows", "darwin": "macos"}.get(sys.platform, "linux"),
@@ -353,11 +485,8 @@ def detect(java_exe: str | None = None) -> dict:
         },
         "ram": {"total_mb": ram_total, "avail_mb": ram_avail},
         "gpu": real_gpus,
-        "disk": {
-            "type": (sysinfo.get("disk_type") or "未知"),
-            # 安装盘剩余空间：判够不够放下 assets + libraries（约 3~5 GB）
-            "free_mb": _free_mb(os.path.expanduser("~")),
-        },
+        "disk": _disk_report(sysinfo, data_dir or os.environ.get("COGCRAFT_DATA_DIR")
+                             or os.path.expanduser("~")),
         "pagefile_mb": sysinfo.get("pagefile_mb"),  # Windows 才有，-1 = 未启用
         "java": detect_java(java_exe),
     }

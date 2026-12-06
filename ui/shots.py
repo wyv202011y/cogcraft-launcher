@@ -53,8 +53,15 @@ STATES = {
       window.__onEvent('error', {text: '3 个文件下载失败，可以点重试继续（已下载的不会重下）'});""", ""),
     "05-游戏运行中": ("""
       window.__onEvent('phase', {phase: 'running'});""", ""),
+    # 点面板必须等 state 到手再点，否则截到的是全「—」的骨架
     "06-设置面板": ("""
-      document.getElementById('btnSettings').click();""", ""),
+      // 这台开发机是 Linux，can_choose_dir 恒 false；截图时按 Windows 的样子覆盖一下，
+      // 只为核对「资源位置」这一行的排版（真机的值由后端给）
+      MOCK_API.state().then(function(st){ S=st;
+        st.can_choose_dir = true; st.game_dir_custom = true;
+        var BS = String.fromCharCode(92);
+        st.game_dir = ['D:', 'CogCraft', 'cogcraft-client'].join(BS);
+        render(st); document.getElementById('btnSettings').click(); });""", "?mock=1"),
     "07-内存不足提示": ("""
       window.__onEvent('phase', {phase: 'exited',
         text: '游戏已退出', oom: 'heap', suggest_mb: 7168});""", ""),

@@ -155,6 +155,39 @@ function render(st){
     render(st2);
   };
 
+  // 资源位置：只有 Windows 露出来（macOS 的资源在 .app 里，保持老逻辑）
+  const gdRow = $('gameDirRow');
+  if (gdRow){
+    const can = !!st.can_choose_dir;
+    gdRow.hidden = !can;
+    if (can){
+      const gd = st.game_dir || '';
+      const custom = !!st.game_dir_custom;
+      const freeGb = ((st.hardware || {}).disk || {}).free_mb;
+      $('gameDirHint').textContent = gd + (custom ? '（自定义）' : '')
+        + (freeGb ? ' · 剩 ' + Math.round(freeGb / 1024) + ' GB' : '');
+      const b = $('btnGameDir');
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          const r = await api.choose_game_dir();
+          if (r && r.error){ toast(r.error); return; }
+          if (!r || !r.dir) return;                 // 用户点了取消
+          b.textContent = '正在处理…';
+          const st2 = await api.set_game_dir(r.dir);
+          if (st2 && st2.error){ toast(st2.error); return; }
+          render(st2);
+          if (st2 && st2.gamedir_note) toast(st2.gamedir_note);
+        } catch (e){
+          toast('改位置失败：' + ((e && e.message) || e));
+        } finally {
+          b.disabled = false;
+          b.textContent = '更改…';
+        }
+      };
+    }
+  }
+
   const aj = (st.settings || {}).auto_join !== false;
   [].forEach.call($('autoJoinSeg').children, b => {
     b.classList.toggle('on', (b.dataset.v === '1') === aj);

@@ -1,12 +1,14 @@
-// 首次引导向导（昵称/硬件检测/选版本/加群/就绪）
+// 首次引导向导（登录/硬件检测/选版本/绑定 QQ/加群/就绪）
 // 拆自原 ui/index.html 第 973-1227 行（拆分前备份 index.html.bak_before_split_*）
 
 'use strict';
 
-const WNAME = ['欢迎', '登录账号', '加入交流群', '绑定 QQ', '硬件检测', '选择版本', '准备就绪'];
+const WNAME = ['欢迎', '登录账号', '硬件检测', '选择版本', '绑定 QQ', '加入交流群', '准备就绪'];
 let authMode = 'login';   // 'login' | 'register'，登录步内部切换用
 // 群信息：与官网导航栏同源（463960828），改群时这里和站上一起改
 const QQ_GROUP = '463960828';
+// 绑定用的 QQ 机器人（LLOneBot 登录号）。私聊发码也认，所以不强制进群。
+const BOT_QQ = '3776084268';
 const QQ_URL = 'https://qm.qq.com/q/xqjGbFAQIU';
 const LAST = WNAME.length - 1;
 // 服务器用这个 ID 认人，所以规则跟 Minecraft 用户名一致，额外允许中文
@@ -27,6 +29,27 @@ function openWizard(){
   renderWizard();
 }
 function closeWizard(){ $('wizard').classList.remove('on'); }
+
+// 内存一律按 GB 说：12288 MB / 6144 MB 这种数字玩家没法一眼换算。
+function fmtRam(mb){
+  const n = Number(mb) || 0;
+  if (!n) return '—';
+  if (n < 1024) return n + ' MB';
+  const gb = n / 1024;
+  return (Math.abs(gb - Math.round(gb)) < 0.05 ? Math.round(gb) : gb.toFixed(1)) + ' GB';
+}
+
+// 推荐哪一档是后端算的（engine/jvm.py 里带阈值和实测分），但那段字符串是给排障看的：
+// 里面全是 GC、阈值、OOM 这类词，摆在引导页玩家读不懂。这里只翻成一句结论，
+// 具体数字上面那条「性能实测」已经列了。
+function pickAdvice(st, variants){
+  const auto = st.variant_auto || '';
+  const name = (variants.find(v => v.id === auto) || {}).name || '高配版';
+  if (auto.indexOf('full') >= 0){
+    return '这台电脑跑 ' + name + ' 没问题 —— 光影、远景、界面美化都能开满。';
+  }
+  return '这台电脑跑高配版会有些吃力，先用 ' + name + ' 更稳，之后想换随时能在设置里切。';
+}
 
 function renderWizard(){
   const st = S || {};
@@ -62,12 +85,10 @@ function renderWizard(){
       '<div class="mark" style="width:74px;height:74px;border-radius:19px">' +
         '<span style="font-size:28px">cc</span></div>' +
       '<div class="wtitle" style="margin-top:22px">欢迎来到 cogcraft</div>' +
-      '<div class="wsub">这是像素工坊的专属客户端，只需要点几次，' +
-        '剩下的下载和配置它自己会做完。<br>' +
-        '不需要你装 Java、不需要你去找整合包、也不需要挑版本。</div>' +
+      '<div class="wsub">这是像素工坊的专属客户端。登录之后，下载和配置都由它完成 —— ' +
+        '不用装 Java，不用自己找整合包，也不用填启动参数。</div>' +
       '<div class="wsub" style="margin-top:16px;color:var(--t-dim);font-size:11.5px">' +
-        '整个过程约 10~15 分钟，取决于你的网速。中途关掉也没关系，' +
-        '下次打开会接着下。</div>';
+        '接下来大约要 10 到 15 分钟，看你的网速。中途关掉没关系，下次打开接着下。</div>';
   }
 
   if (wStep === 1){
@@ -82,10 +103,13 @@ function renderWizard(){
             '<div class="acct-name">' + esc(authState.player_name || '') + '</div>' +
             '<div class="acct-sub">cogcraft 账号</div>' +
           '</div>' +
+          '<button class="btn sub acct-out" id="wLogout">退出登录</button>' +
         '</div>' +
-        '<div class="wsub" style="margin-top:18px">进游戏后用的就是这个 ID。' +
-          '<br><span style="color:var(--t-dim)">要换人点下面的「退出登录」，换账号要重新输密码。</span></div>';
+        '<div class="wsub" style="margin-top:18px">进游戏后用的就是这个 ID。<br>' +
+          '<span style="color:var(--t-dim)">要换个人玩，点卡片右边的「退出登录」，换账号需要重新输密码。</span></div>';
       $('wNext').textContent = '继续';
+      const lo = $('wLogout');
+      if (lo) lo.onclick = doLogout;
     } else {
       const isReg = authMode === 'register';
       body.innerHTML =
@@ -106,21 +130,20 @@ function renderWizard(){
     }
   }
 
-  if (wStep === 3){
+  if (wStep === 4){
     body.innerHTML =
       '<div class="wsec">绑定你的 QQ</div>' +
-      '<div class="wsub">绑定之后，服务器通知、活动、处理问题都能直接找到你。<br>' +
+      '<div class="wsub">绑好之后，开服通知、活动、出问题找人，都能直接联系到你。<br>' +
         '<span style="color:var(--t-dim)">这一步必须完成 —— 绑好才能进服务器。</span></div>' +
       '<div class="bindarea" id="bindArea"><div class="bindwait">正在获取验证码…</div></div>';
     fillBindArea();
   }
 
-  if (wStep === 4){
+  if (wStep === 2){
     const hw = st.hardware || {};
     const cpu = hw.cpu || {}, ram = hw.ram || {};
     const gpu = (hw.gpu || [])[0] || {};
     const disk = hw.disk || {}, java = hw.java || {};
-    const reason = st.variant_reason || '硬件满足推荐要求';
     body.innerHTML =
       '<div class="wsec">你的电脑</div>' +
       '<div class="hwbox">' +
@@ -139,16 +162,14 @@ function renderWizard(){
           (disk.free_mb ? '，剩余 ' + Math.round(disk.free_mb / 1024) + ' GB' : '') +
         '</span></div>' +
         '<div class="hwrow"><span class="k">Java</span><span class="v">' +
-          (java.major ? java.major + '（' + java.bits + ' 位）' : '未安装 · 启动器自带，无需你操心') +
+          (java.major ? java.major + '（' + java.bits + ' 位）' : '未安装 · 启动器自带，不用你装') +
         '</span></div>' +
       '</div>' +
       benchBlock(st.bench) +
-      '<div class="wsub" style="margin-top:18px">根据这些信息，我们建议你用 <b>' +
-        ((variants.find(v => v.id === st.variant_auto) || {}).name || '高配版') +
-        '</b>。<br><span style="color:var(--t-dim)">' + reason + '</span></div>';
+      '<div class="wsub" style="margin-top:18px">' + pickAdvice(st, variants) + '</div>';
   }
 
-  if (wStep === 5){
+  if (wStep === 3){
     body.innerHTML =
       '<div class="wsec">选一个版本</div>' +
       '<div class="vcards">' + variants.map(v => {
@@ -156,11 +177,12 @@ function renderWizard(){
         return '<div class="vcard' + (v.id === cur ? ' on' : '') + '" data-v="' + v.id + '">' +
           '<div class="vt">' + v.name + (auto ? '<em>推荐</em>' : '') + '</div>' +
           '<div class="vd">' + (v.desc || '') + '</div>' +
-          '<div class="vm">' + v.mods_count + ' 个模组 · 至少 ' + v.min_ram_mb + ' MB 内存</div>' +
+          '<div class="vm">' + v.mods_count + ' 个模组 · 至少 ' + fmtRam(v.min_ram_mb) + ' 内存</div>' +
           '</div>';
       }).join('') + '</div>' +
       '<div class="wsub" style="margin-top:20px;font-size:11.5px;color:var(--t-dim)">' +
-        '两个版本用的是同一个客户端，随时可以在设置里切换，存档通用。</div>';
+        (variants.length > 2 ? '这些版本' : '两个版本') +
+        '用的是同一套客户端，随时可以在设置里切换，存档通用。</div>';
     [].forEach.call(body.querySelectorAll('.vcard'), c => {
       c.onclick = async () => {
         const st2 = await api.set_variant(c.dataset.v);
@@ -170,9 +192,9 @@ function renderWizard(){
     });
   }
 
-  if (wStep === 2){
+  if (wStep === 5){
     body.innerHTML =
-      '<div class="wsec">装之前先进个群</div>' +
+      '<div class="wsec">加个交流群</div>' +
       '<div class="qqbox">' +
         '<div class="qqtop"><span class="qqq">QQ</span>' +
           '<div><div class="qqn">像素工坊 · 玩家交流群</div>' +
@@ -185,8 +207,8 @@ function renderWizard(){
         '<div class="qqhint" id="qqHint"></div>' +
       '</div>' +
       '<div class="wsub" style="margin-top:16px">' +
-        '装好之后如果崩了、卡了、进不去服，在群里说一声比一个人瞎试快得多。<br>' +
-        '<span style="color:var(--t-dim)">下一步要绑 QQ，验证码得在群里发出来 —— 所以先进群。</span></div>';
+        '进群主要是图个方便：人多，出问题喊一声就有人应。<br>' +
+        '<span style="color:var(--t-dim)">这一步可以跳过 —— 不加群也能安装、进服、绑定 QQ。</span></div>';
     bindQQStep();
   }
 
@@ -202,8 +224,8 @@ function renderWizard(){
           (server.name || '像素工坊') + ' <em>' + (server.address || '') + '</em></span></div>' +
         '<div class="rw"><span class="k">客户端版本</span><span class="v">' +
           (v.name || '—') + ' <em>' + (v.mods_count || '—') + ' 个模组</em></span></div>' +
-        '<div class="rw"><span class="k">游戏内存</span><span class="v">' + memMb +
-          ' MB <em>' + (mem.gc ? mem.gc + ' GC' : '') + '</em></span></div>' +
+        '<div class="rw"><span class="k">游戏内存</span><span class="v">' +
+          fmtRam(memMb) + '</span></div>' +
         '<div class="rw"><span class="k">需要下载</span><span class="v">' +
           (pend.files || 0) + ' 个文件 <em>' + fmtBytes(pend.bytes || 0) + '</em></span></div>' +
         '<div class="rw"><span class="k">安装到</span><span class="v mono" ' +
@@ -216,7 +238,7 @@ function renderWizard(){
           '</span></div>' +
       '</div>' +
       '<div class="wsub" style="margin-top:18px;font-size:11.5px;color:var(--t-dim)">' +
-        '点「开始安装」后就可以去干别的了，装完会自动进游戏。</div>';
+        '点「开始安装」就可以去忙别的了，装完会自动打开游戏。</div>';
   }
 }
 

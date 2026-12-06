@@ -428,6 +428,12 @@ input[type=text]:focus{ border-color:var(--focus-line); }
   user-select:all; -webkit-user-select:all; }
 .bindbig-cd{ margin-top:13px; font-size:12.5px; color:var(--t-dim); }
 
+/* 引导「已登录」分支：退出登录放在身份卡片右侧，跟身份挨着，
+   不要另起一行（另起一行会落到左边文字栏，跟居中的卡片对不齐） */
+.acct-card .acct-out{ margin-left:auto; flex:none; width:auto; height:32px;
+  padding:0 14px; font-size:12.5px; font-weight:500; letter-spacing:.4px; border-radius:9px; }
+/* 绑定码下面那行「私聊也行」的说明 */
+.bindbig-tip{ margin-top:12px; font-size:11.5px; color:var(--t-dim); line-height:1.7; }
 .bindops{ display:flex; gap:10px; margin-top:16px; }
 .bindops .btn{ flex:1; }
 

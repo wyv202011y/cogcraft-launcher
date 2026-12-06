@@ -114,11 +114,36 @@ STATES = {
       " var h = document.querySelector('.hero'); if (h) h.style.display = 'none';"
       " renderAcctPanel(); });", "?mock=1"),
 
-    # ── 首次引导 ──
-    "08-引导-欢迎":   ("", "?onboard=1"),
-    "09-引导-硬件检测": ("window.__wiz(1);", "?onboard=1"),
-    "10-引导-选版本":  ("window.__wiz(2);", "?onboard=1"),
-    "11-引导-确认":    ("window.__wiz(3);", "?onboard=1"),
+    # ── 首次引导（7 步：欢迎/登录/硬件/选版本/绑定/加群/就绪）──
+    # ⚠️ 步骤号必须跟 08-wizard.js 的 WNAME 一致：以前这里钉的是旧顺序（1=硬件），
+    # 加了登录和绑定两步之后没跟着改，截出来是错的步骤却顶着旧文件名。
+    # 硬件/选版本要真数据，所以先把 mock 的 state 灌进 S，再跳步。
+    # ?onboard=1 靠 init 走到 openWizard，但 init 先等 waitMethod(bootstrap) 20 秒，
+    # 截图窗口里等不到 —— 以前这张「欢迎」其实一直是主界面。直接 __wiz(0) 调起来。
+    "08-引导-欢迎": ('MOCK_API.state().then(function(st){ S=st; window.__wiz(0); });',
+                    "?mock=1&onboard=1"),
+    "09-引导-登录":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(1); });",
+                      "?mock=1&onboard=1"),
+    "10-引导-硬件检测": ("MOCK_API.state().then(function(st){ S=st; window.__wiz(2); });",
+                      "?mock=1&onboard=1"),
+    "11-引导-选版本":  ("MOCK_API.state().then(function(st){ S=st; window.__wiz(3); });",
+                      "?mock=1&onboard=1"),
+    # 绑定步要求已登录，否则只显示「这一步需要先登录账号」
+    "22-引导-绑定QQ": (
+                      "MOCK_API.state().then(function(st){"
+                      " S=st;"
+                      " S.auth=Object.assign({}, S.auth, {logged_in:true, player_name:'Wangyingbo'});"
+                      " window.__wiz(4); });", "?mock=1&onboard=1"),
+    "23-引导-加群":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(5); });",
+                      "?mock=1&onboard=1"),
+    # 已登录分支：这页原来写着「点下面的『退出登录』」但按钮根本不存在
+    "25-引导-已登录": (
+                      "MOCK_API.state().then(function(st){"
+                      " S=st;"
+                      " S.auth=Object.assign({}, S.auth, {logged_in:true, player_name:'Wangyingbo'});"
+                      " window.__wiz(1); });", "?mock=1&onboard=1"),
+    "24-引导-确认":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(6); });",
+                      "?mock=1&onboard=1"),
 
     # ── 下载详情 ──
     "12-下载详情": ("""

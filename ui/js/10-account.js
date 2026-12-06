@@ -104,9 +104,11 @@ function bindShowCode(box, r, opts){
   const line = '绑定' + String(r.code || '');
   box.innerHTML =
     '<div class="bindbig">' +
-      '<div class="bindbig-lbl">把这行整条发到 QQ 群</div>' +
+      '<div class="bindbig-lbl">把这行整条发给机器人</div>' +
       '<div class="bindbig-code">' + bindEsc(line) + '</div>' +
       '<div class="bindbig-cd" id="bindBigCd"></div>' +
+      '<div class="bindbig-tip">没进群也行：加 QQ ' + BOT_QQ + ' 为好友，私聊发这行。' +
+        '在群里发不会收到回复，结果都看这个窗口。</div>' +
     '</div>' +
     '<div class="bindops" id="bindOps"></div>' +
     '<div class="bindops" id="bindOpsLater" style="display:none"></div>';

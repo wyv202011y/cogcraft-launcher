@@ -31,6 +31,9 @@ function handleEvent(kind, data){
     $('pill').textContent = '❌ 失败';
     $('tbState').textContent = '出错了';
     console.error(data.detail || '');
+  } else if (kind === 'notice') {
+    // 后端在启动前顺手处理掉的东西（如移出清单外模组），只提示，不打断
+    toast(data.text || '已自动整理客户端文件');
   } else if (kind === 'bench') {
     applyBench(data);
   } else if (kind === 'auth') {

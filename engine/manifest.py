@@ -341,13 +341,20 @@ def plan_sync(variant: dict, game_dir: str, verify_hash: bool = True,
     # 规则：按「文件名里第一个版本号之前的部分」归族，同族里只要不是清单指定的那一个，
     # 一律算旧版本。只动 mods/ 顶层的 .jar，只动「本清单确实管着这个族」的情况。
     stale = stale_same_family(variant, game_dir)
-    for rel in stale:
+
+    # ── 清单外的模组一律移走 ──
+    # 2026-12-06 定：玩家自己往 mods/ 里加/换模组，是进服报错与「连接已丢失」的
+    # 主要来源之一（同 modId 双份、名字被改、.jar.disabled 关掉必需模组）。整合包
+    # 已经带了小地图这类常用功能，所以清单外的 jar 不再保留，统一移到
+    # .cogcraft/removed/<时间戳>/（可恢复，不硬删）。
+    extra = extra_mods(variant, game_dir)
+    for rel in extra + stale:
         if rel not in delete:
             delete.append(rel)
 
     return {"download": download, "ready": ready, "delete": delete,
             "bytes_needed": bytes_needed, "hashed": hashed, "trusted": trusted,
-            "errors": errors, "stale": stale}
+            "errors": errors, "stale": stale, "extra": extra}
 
 
 _VER_RE = re.compile(r"\d+\.\d+")
@@ -392,4 +399,55 @@ def stale_same_family(variant: dict, game_dir: str) -> list[str]:
         if name == shipped[fam]:
             continue
         out.append(f"mods/{name}")
+    return out
+
+
+def _shipped_mods(variant: dict) -> set[str]:
+    """清单里 mods/ 下的文件，返回「相对路径小写」集合。"""
+    out = set()
+    for f in variant.get("files", []):
+        rel = (f.get("path") or "").lstrip("/").replace("\\", "/")
+        if not rel.startswith("mods/"):
+            continue
+        out.add(rel.casefold())
+    return out
+
+
+def extra_mods(variant: dict, game_dir: str) -> list[str]:
+    """mods/ 里清单没有的 jar（含 .jar.disabled 与一层子目录）。
+
+    只认「文件在不在清单里」，不猜玩家意图：清单里没有的一律算多余。
+    `config/`、`resourcepacks/`、`shaderpacks/`、`saves/` 一概不碰。
+    """
+    shipped = _shipped_mods(variant)
+    mods_dir = os.path.join(game_dir, "mods")
+    if not os.path.isdir(mods_dir):
+        return []
+    out = []
+    for root, dirs, files in os.walk(mods_dir):
+        depth = os.path.relpath(root, mods_dir).count(os.sep)
+        if depth >= 1:
+            dirs[:] = []          # 只看 mods/ 与它的一层子目录
+        for name in files:
+            low = name.lower()
+            if not (low.endswith(".jar") or low.endswith(".jar.disabled")):
+                continue
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, game_dir).replace(os.sep, "/")
+            if rel.casefold() in shipped:
+                continue
+            out.append(rel)
+    return sorted(out)
+
+
+def missing_mods(variant: dict, game_dir: str) -> list[str]:
+    """清单要求的 mods/ 文件里，本地缺哪些（相对路径）。"""
+    out = []
+    for f in variant.get("files", []):
+        rel = (f.get("path") or "").lstrip("/").replace("\\", "/")
+        if not rel.startswith("mods/"):
+            continue
+        if os.path.exists(os.path.join(game_dir, rel.replace("/", os.sep))):
+            continue
+        out.append(rel)
     return out

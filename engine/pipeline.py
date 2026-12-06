@@ -548,10 +548,12 @@ class Pipeline:
     def step_files(self) -> None:
         self._emit(Step.FILES, 0.01, "核对客户端文件…")
 
-        # 清空上一轮的移除暂存区
-        trash = os.path.join(self.game_dir, ".cogcraft", "removed")
-        if os.path.isdir(trash):
-            shutil.rmtree(trash, ignore_errors=True)
+        # 移除暂存区：每轮一个时间戳子目录，只留最近 5 轮 —— 以前是整目录清空，
+        # 玩家误删/移走的东西下一轮准备就彻底没了，等于没留回滚路。
+        trash_root = os.path.join(self.game_dir, ".cogcraft", "removed")
+        _prune_trash(trash_root, keep=5)
+        trash = os.path.join(trash_root, time.strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(trash, exist_ok=True)
 
         plan = manifest_mod.plan_sync(self.variant, self.game_dir)
         total = len(plan["download"])
@@ -571,6 +573,11 @@ class Pipeline:
         if stale:
             self._log("[files] 清理同族旧版本 %d 个：%s"
                       % (len(stale), "、".join(os.path.basename(x) for x in stale[:6])))
+
+        extra = plan.get("extra") or []
+        if extra:
+            self._log("[files] 移出清单外模组 %d 个：%s"
+                      % (len(extra), "、".join(os.path.basename(x) for x in extra[:6])))
 
         if not total:
             self._emit(Step.FILES, 1.0,
@@ -762,3 +769,14 @@ class Pipeline:
         report["total"] = round(time.time() - t0, 1)
         self._emit(Step.DONE, 1.0, "可以进入游戏了")
         return report
+
+
+def _prune_trash(root: str, keep: int = 5) -> None:
+    """只留最近 keep 个时间戳子目录（外加历史遗留的平铺文件不动）。"""
+    try:
+        names = [n for n in os.listdir(root)
+                 if os.path.isdir(os.path.join(root, n))]
+    except Exception:
+        return
+    for n in sorted(names)[:-keep] if len(names) > keep else []:
+        shutil.rmtree(os.path.join(root, n), ignore_errors=True)

@@ -1555,6 +1555,23 @@ class Api:
         return True
 
     # ── 启动游戏 ──
+    def _purge_mods(self, game_dir: str, rels: list[str]) -> list[str]:
+        """把 mods/ 里多余的文件移到 .cogcraft/removed/<时间戳>/，成功一个记一个。"""
+        import shutil
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        trash = os.path.join(game_dir, ".cogcraft", "removed", stamp)
+        moved = []
+        for rel in rels:
+            src = os.path.join(game_dir, rel.replace("/", os.sep))
+            dst = os.path.join(trash, rel.replace("/", os.sep))
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(src, dst)
+                moved.append(rel)
+            except Exception as e:
+                self._log(f"[launch] 移走 {rel} 失败：{e}")
+        return moved
+
     def _launch_now(self, java: str):
         from launch import build_command
 
@@ -1592,24 +1609,39 @@ class Api:
         gd_launch = self.game_dir()
         self._log(f"[launch] 资源目录={gd_launch} 加载器={loader_id}")
 
-        # 旧版本模组没清干净就不许进游戏。清单的 delete 只认「发布时知道的老名字」，
-        # 玩家机器上更早的版本（实测 tacz 1.0.5）没人删，就一直躺在 mods/ 里：
-        # 进服表现是「连接已丢失 / 客户端希望 1.0.5 的载荷，但服务器端希望
-        # 1.2.0-port-trial.2」，玩家根本看不出是模组版本的事。
+        # 玩家往 mods/ 里加/换模组是「连接已丢失」和 duplicate mod 的主要来源。
+        # 2026-12-06 定：清单外的 jar 一律移走（.cogcraft/removed/<时间戳>/，可恢复），
+        # 并在界面上说一句，然后照常启动；清单要求的模组缺了就拦下，让先「开始准备」。
         try:
             _v = manifest_mod.pick_variant(
                 mf_now, self.resolve_variant_id(mf=mf_now))
-            stale = manifest_mod.stale_same_family(_v, gd_launch)
+            junk = manifest_mod.extra_mods(_v, gd_launch)
         except Exception as e:
-            stale = []
-            self._log(f"[launch] 旧版本模组检查跳过（{e}）")
-        if stale:
-            names = "、".join(os.path.basename(x) for x in stale[:3])
-            self._log(f"[launch] 拦下启动：mods/ 有旧版本模组 {names}")
+            junk = []
+            self._log(f"[launch] 清单外模组检查跳过（{e}）")
+        if junk:
+            moved = self._purge_mods(gd_launch, junk)
+            if moved:
+                names = "、".join(os.path.basename(x) for x in moved[:4])
+                more = "" if len(moved) <= 4 else f" 等 {len(moved)} 个"
+                self._log(f"[launch] 移出清单外模组 {len(moved)} 个：{names}")
+                self.emit("notice", {
+                    "text": f"已移出 {len(moved)} 个清单外的模组（{names}{more}），"
+                            f"整合包自带所需功能，不需要自己加"})
+        try:
+            _v = manifest_mod.pick_variant(
+                mf_now, self.resolve_variant_id(mf=mf_now))
+            need = manifest_mod.missing_mods(_v, gd_launch)
+        except Exception:
+            need = []
+        if need:
+            names = "、".join(os.path.basename(x) for x in need[:3])
+            self._log(f"[launch] 拦下启动：mods/ 缺 {len(need)} 个模组（{names}）")
             self.emit("error", {
-                "text": f"客户端里有旧版本的模组（{names}），"
-                        f"先点「开始准备」清理掉再进游戏"})
+                "text": f"还差 {len(need)} 个模组没准备好（{names}），"
+                        f"先点「开始准备」再进游戏"})
             return
+
         cmd, _merged = build_command(
             gd_launch, loader_id, java,
             {"player_name": cred["player_name"],

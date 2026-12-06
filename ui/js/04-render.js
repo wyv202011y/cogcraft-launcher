@@ -88,11 +88,11 @@ function render(st){
     ready = false;
     $('btnMain').textContent = pending.files > 0
       ? '开始准备 (' + pending.files + ' 个文件)'
-      : (needClean ? '开始准备 (清理 ' + pending.removed + ' 个旧文件)' : '开始准备');
+      : (needClean ? '开始准备 (整理 ' + pending.removed + ' 个文件)' : '开始准备');
     setBar('fill'); $('barFill').style.width = '0%';
     $('pText').textContent = pending.files > 0
       ? '需要下载 ' + fmtBytes(pending.bytes)
-      : (needClean ? '有旧版本的模组要清理' : '还差游戏组件没装好');
+      : (needClean ? '有清单外的模组要移出' : '还差游戏组件没装好');
     $('pPct').textContent = '';
     $('btnMain').disabled = false;
     $('pill').className = 'pill'; $('pill').textContent = '待准备';

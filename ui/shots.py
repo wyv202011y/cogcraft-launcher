@@ -128,6 +128,9 @@ STATES = {
                       "?mock=1&onboard=1"),
     "11-引导-选版本":  ("MOCK_API.state().then(function(st){ S=st; window.__wiz(3); });",
                       "?mock=1&onboard=1"),
+    # 桥接失败那一屏：Windows 上首次启动真的会撞到，出图以后改文案有对照
+    "00-启动-桥接失败": ("setTimeout(function(){ showBridgeFail(); }, 300);",
+                      "?mock=1"),
     # 绑定步要求已登录，否则只显示「这一步需要先登录账号」
     # 加群 + 绑定已经合成一页（第 4 步），要登录态才能拿到绑定码
     "22-引导-加群绑定": (

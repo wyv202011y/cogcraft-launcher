@@ -1506,6 +1506,23 @@ def main():
     # 老版本把数据放在用户目录，新版本搬进 .app：只做一次，失败也只是继续用老位置
     mig = migrate_legacy_data()
     api = Api()
+    # 启动横幅先落一行：桥接没挂上时，launcher.log 有没有这一行就是「后端到底跑起来没有」
+    # 的分水岭。玩家的机器上没有控制台，日志是唯一能带出来的证据。
+    try:
+        import platform as _pf
+        _wv = "?"
+        try:
+            import webview as _wvmod
+            _wv = getattr(_wvmod, "__version__", "?")
+        except Exception as _e:
+            _wv = "import失败:" + str(_e)
+        api._log(
+            f"[boot] cogcraft {VERSION} · {_pf.system()} {_pf.release()} · py{sys.version_info.major}.{sys.version_info.minor}"
+            f" · frozen={bool(getattr(sys, 'frozen', False))} · pywebview={_wv}"
+            f" · data={appdata_dir()}"
+        )
+    except Exception:
+        pass
     # 上一轮自更新留下的残局：没装成的下载包、没删掉的旧版本备份，启动时清掉。
     # （新版起得来，脚本本该自己删备份；进程被强杀之类的意外会留下垃圾）
     try:
@@ -1528,7 +1545,16 @@ def main():
         js_api=api,
     )
     api.win = win
-    webview.start(debug=bool(os.environ.get("COGCRAFT_DEBUG")))
+    # 窗口起来之后如果桥接炸了，异常只会打到看不见的 stderr —— 兜住写进日志
+    try:
+        webview.start(debug=bool(os.environ.get("COGCRAFT_DEBUG")))
+    except Exception:
+        import traceback as _tb
+        try:
+            api._log("[boot] webview.start 抛异常：\n" + _tb.format_exc())
+        except Exception:
+            pass
+        raise
 
 
 if __name__ == "__main__":

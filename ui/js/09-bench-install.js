@@ -30,17 +30,60 @@ async function startInstall(){
   startPolling();
 }
 
+// 桥接不上时的收场：给能带走的诊断信息 + 后台继续盯着（挂上了自己重进）。
+// 以前是等 20 秒直接报红让玩家「重启应用」——慢机器、杀毒软件扫 exe、WebView2 冷启动
+// 都可能超过 20 秒，等于把马上就能好的机器判死，还什么线索都没留下。
+function showBridgeFail(){
+  $('pText').textContent = '启动器后端没有响应（桥接未就绪）';
+  setBar('error');
+  const pill = $('pill');
+  if (pill) pill.textContent = '后端未就绪';
+  $('btnMain').textContent = '重试';
+  $('btnMain').disabled = false;
+  $('btnMain').onclick = () => location.reload();
+  const d = $('btnDiag');
+  if (d){
+    d.hidden = false;
+    d.onclick = async function(){
+      const txt = bridgeDiag('90 秒内没等到 bootstrap');
+      d.textContent = '已复制，发给管理员';
+      try { await navigator.clipboard.writeText(txt); }
+      catch (_){
+        // file:// 下 clipboard 经常被判非安全上下文，留一条退路
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select(); document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch (_) { d.textContent = '复制失败，看 %APPDATA%\\cogcraft\\launcher.log'; }
+      }
+      try { await api.client_error('bridge 未就绪\n' + txt); } catch (_) {}
+    };
+  }
+  // 有时候桥只是更晚才挂上（几十秒到一分钟）。后台每 3 秒看一眼，一旦可用自动重进，
+  // 不用玩家理解发生了什么、也不用他再点一次。
+  (async function retryLater(){
+    for (let i = 0; i < 40; i++){
+      await new Promise(function(r){ setTimeout(r, 3000); });
+      if (hasMethod('bootstrap')){ location.reload(); return; }
+    }
+  })();
+}
+
 // ═══ 启动 ═══
 (async function init(){
   try {
-    // 先等后端桥接把方法挂上（macOS 上桥分两步注入，只等对象存在不够）
-    const bridged = await waitMethod('bootstrap', 20000);
-    if (!bridged && !MOCK_API) {
-      $('pText').textContent = '启动器后端没有响应（桥接未就绪），请重启应用';
-      setBar('error');
-      $('btnMain').textContent = '重试';
-      $('btnMain').disabled = false;
-      $('btnMain').onclick = () => location.reload();
+    // 先等后端桥接把方法挂上（macOS 上桥分两步注入，只等对象存在不够）。
+    // 边等边报进度，最长 90 秒：真挂上了就接着走，不打断。
+    // 浏览器/mock 预览模式不必等（等就是白等 90 秒，截图也一起变慢）
+    const ms = await waitBridge(MOCK_API ? 0 : 90000, function(el){
+      if (el > 8000 && el < 30000) $('pText').textContent = '后端还在启动，稍等一会儿…';
+      else if (el >= 30000 && el < 60000) $('pText').textContent = '还在等后端响应（第一次启动会慢一些）';
+      else if (el >= 60000) $('pText').textContent = '快好了，再等几秒…';
+    });
+    window.__bridgeMs = ms;
+    if (ms < 0 && !MOCK_API){
+      showBridgeFail();
       return;
     }
     const st = await api.bootstrap();
@@ -60,6 +103,8 @@ async function startInstall(){
     $('pText').textContent = '启动器初始化失败：' + emsg;
     $('btnMain').textContent = '重试';
     $('btnMain').disabled = false;
+    $('btnMain').onclick = () => location.reload();
+    const dg = $('btnDiag'); if (dg) dg.hidden = false;
     // 错误落盘到后端 launcher.log —— 用户机器上没有控制台，日志是唯一排障入口
     try { api.client_error('bootstrap 失败: ' + emsg + '\n' + ((e && e.stack) || '')); } catch (_) {}
   }

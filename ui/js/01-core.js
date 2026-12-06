@@ -37,6 +37,49 @@ async function waitMethod(name, ms){
     await new Promise(r => setTimeout(r, 100));
   }
 }
+// 启动期 JS 报错先收着：桥挂了的话，控制台看不到，这是唯一能带出去的线索
+window.__bootErrors = [];
+window.addEventListener('error', function(e){
+  try {
+    window.__bootErrors.push((e.message || '') + ' @' + (e.filename || '').split('/').pop() + ':' + e.lineno);
+  } catch (_) {}
+});
+window.addEventListener('unhandledrejection', function(e){
+  try { window.__bootErrors.push('promise: ' + ((e.reason && (e.reason.message || e.reason)) || '?')); } catch (_) {}
+});
+
+// 等到某个方法真的可用为止，期间回调进度。waitMethod 是「一次等到底」，
+// 这里要的是「边等边报进度」，第一屏的文案靠它更新。
+async function waitBridge(ms, onTick){
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms){
+    if (hasMethod('bootstrap')) return Date.now() - t0;
+    await new Promise(function(r){ setTimeout(r, 120); });
+    if (onTick) { try { onTick(Date.now() - t0); } catch (_) {} }
+  }
+  return hasMethod('bootstrap') ? (Date.now() - t0) : -1;
+}
+
+// 桥接不上时给玩家/管理员一段可直接粘过来的文本。
+// 用户机器上没有控制台、也拿不到 Python 侧的输出，所以这里尽量把环境特征带全。
+function bridgeDiag(extra){
+  const w = window.pywebview || null;
+  let meths = [];
+  try { meths = (w && w.api) ? Object.keys(w.api) : []; } catch (_) {}
+  const lines = [
+    '时间: ' + new Date().toISOString(),
+    '页面: ' + location.href,
+    'UA: ' + navigator.userAgent,
+    'WebView2 通道: ' + !!(window.chrome && window.chrome.webview),
+    'window.pywebview: ' + !!w + ' · api 对象: ' + !!(w && w.api) + ' · 方法数: ' + meths.length,
+    '方法: ' + (meths.slice(0, 15).join(',') || '(无)'),
+    '等桥用时: ' + (window.__bridgeMs >= 0 ? window.__bridgeMs + 'ms' : '进行中'),
+    'JS 报错: ' + (window.__bootErrors.length ? window.__bootErrors.join(' | ') : '无'),
+    '额外: ' + (extra || '无'),
+  ];
+  return lines.join('\n');
+}
+
 const api = new Proxy({}, {
   get(_t, name){
     return async function(...args){

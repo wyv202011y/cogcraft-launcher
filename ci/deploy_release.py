@@ -34,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 
-SITE_ROOT = "/www/wwwroot/www.cogcraft.top/client"
+SITE_ROOT = "/www/wwwroot/www.cogcraft.top/client"   # 默认值，--site-root 可覆盖（演练用）
 # 与 tools/publish_launcher_meta.py 的 PLATFORM_DIRS 保持一致：站点就是这套目录
 ASSET_DIRS = {
     "cogcraft-windows-x64.zip": "windows",
@@ -94,6 +94,11 @@ def main() -> int:
     ap.add_argument("--min-supported", default=None,
                     help="不给 = 沿用线上值；给空串 = 明确清掉强制升级")
     ap.add_argument("--dry-run", action="store_true")
+    # 下面两个只为「演练」存在：把目标换成临时目录/关掉公网自检，
+    # 就能在不碰玩家链路的前提下把上传 + 元数据跑一遍真流程。
+    ap.add_argument("--site-root", default=SITE_ROOT,
+                    help="默认线上 client 目录；演练时给 /tmp/xxx")
+    ap.add_argument("--no-verify", action="store_true", help="跳过公网自检（仅演练用）")
     args = ap.parse_args()
 
     tag = args.tag.strip()
@@ -134,11 +139,16 @@ def main() -> int:
     for z in zips:
         d = ASSET_DIRS[os.path.basename(z)]
         run(ssh_base + [f"{user}@{host}",
-                        f"mkdir -p {SITE_ROOT}/{d} && chown -R www:www {SITE_ROOT}/{d}"],
+                        f"mkdir -p {args.site_root}/{d} && chown -R www:www {args.site_root}/{d}"],
             args.dry_run)
         run(["scp", "-i", key, "-o", "IdentitiesOnly=yes",
              "-o", "StrictHostKeyChecking=accept-new",
-             z, f"{user}@{host}:{SITE_ROOT}/{d}/"], args.dry_run)
+             z, f"{user}@{host}:{args.site_root}/{d}/"], args.dry_run)
+        # 传完把属主交给 www：nginx 跑在 www 下，root 属主的文件虽然也读得到，
+        # 但和站点里其它文件保持一致，省得以后排查权限时多一个例外
+        run(ssh_base + [f"{user}@{host}",
+                        f"chown www:www {args.site_root}/{d}/{os.path.basename(z)} && "
+                        f"chmod 644 {args.site_root}/{d}/{os.path.basename(z)}"], args.dry_run)
 
     # 2) 生成 latest.json（版本号以 app.py VERSION 为准，--site-layout 拼站点地址）
     min_sup = args.min_supported
@@ -156,18 +166,21 @@ def main() -> int:
 
     # 3) 元数据最后落地 —— 顺序保证「看到更新提示时包一定已经在了」
     run(ssh_base + [f"{user}@{host}",
-                    f"mkdir -p {SITE_ROOT}/launcher && chown -R www:www {SITE_ROOT}/launcher"],
+                    f"mkdir -p {args.site_root}/launcher && chown -R www:www {args.site_root}/launcher"],
         args.dry_run)
     run(["scp", "-i", key, "-o", "IdentitiesOnly=yes",
          "-o", "StrictHostKeyChecking=accept-new",
          os.path.join(args.zip_dir, "latest.json"),
-         f"{user}@{host}:{SITE_ROOT}/launcher/latest.json"], args.dry_run)
+         f"{user}@{host}:{args.site_root}/launcher/latest.json"], args.dry_run)
     run(ssh_base + [f"{user}@{host}",
-                    f"chown www:www {SITE_ROOT}/launcher/latest.json && "
-                    f"chmod 644 {SITE_ROOT}/launcher/latest.json"], args.dry_run)
+                    f"chown www:www {args.site_root}/launcher/latest.json && "
+                    f"chmod 644 {args.site_root}/launcher/latest.json"], args.dry_run)
 
     if args.dry_run:
         print("[deploy] dry-run 结束，未改任何线上文件")
+        return 0
+    if args.no_verify:
+        print(f"[deploy] ✓ 已上传 {version}（{tag}）到 {args.site_root}，公网自检已跳过")
         return 0
 
     # 4) 公网自检：元数据能读到、版本对得上、两个包都能 206 续传

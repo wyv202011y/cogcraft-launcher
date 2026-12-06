@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""打 tag 之后把包送到站点 + 刷新 latest.json（自更新的发布环节）。
+"""打 tag 之后刷新 latest.json（自更新的发布环节）。
 
-为什么要在 CI 里做：
-    以前 latest.json 靠人手跑 tools/publish_launcher_meta.py。忘跑一次，就等于
-    那一版对老用户不存在 —— 客户端本地版本 >= 线上版本 → 显示「已是最新」，
-    没有任何报错。2026-12-06 就是这么漏掉了 1.2.2 ~ 1.2.5 一路的修复。
-    所以发布这件事必须跟着 tag 自动发生，不能靠记性。
+包不放我们自己的站点 —— 直接挂 GitHub Release，客户端下载地址是
+「代理前缀 + GitHub 原始地址」拼出来的，代理给带宽、GitHub 当仓库：
 
-这个脚本负责「传包 + 写元数据 + 验公网」，构建本身仍由 ci/build.py 做。
+    https://cdn.gh-proxy.com/https://github.com/<repo>/releases/download/<tag>/<file>
+
+为什么这么干：站点在香港、玩家在国内，让一台小机器扛 67MB × 全体玩家不划算；
+代理是 CDN 转 GitHub，带宽不是我们的瓶颈，也不占站点流量。代价是代理会挂/限速，
+所以每个平台给一串候选地址（代理优先、直连兜底），客户端 `download_pkg()` 挨个试。
+
+这个脚本只做两件事，都不涉及传包：
+    1. 按 tag 拼出上述地址列表，喂给 tools/publish_launcher_meta.py 生成 latest.json
+    2. 上传这个几 KB 的 JSON（站点 /client/launcher/latest.json 是客户端唯一入口，必须自己控）
 
 纪律：
-    - 只认稳定版 tag（`v1.2.6-20261207`）。`-demo` 包永远不碰 latest.json，
-      也不覆盖 /client/{windows,macos}/ —— demo 是发给管理员看的，不该推给全体玩家。
-    - 先传包、最后写 latest.json。顺序反了会出现「元数据指向还没上传的包」的窗口期。
-    - 公网校验失败就非零退出，让这条流水线红掉 —— 红了要人看，绿着骗人更糟。
+    - 只认稳定版 tag（`v1.2.6-20261207`）。`-demo` 包永不进 latest.json。
+    - 元数据最后落地：先确认 GitHub 上那两个 asset 真的在（HEAD 200/206），再传 JSON。
+    - 公网校验失败就非零退出 —— 红了要人看，绿着骗人更糟。
 
 用法（CI）：
-    python3 ci/deploy_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" \\
-        --notes "改动1|改动2"
-本地先看它会做什么：
-    python3 ci/deploy_release.py --zip-dir dist --tag v1.2.6-20261207 --notes x --dry-run
+    python3 ci/deploy_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" --notes "改动1|改动2"
+本地演练（只上传到临时目录，不碰线上入口）：
+    python3 ci/deploy_release.py --zip-dir dist --tag vX.Y.Z-YYYYMMDD --site-root /tmp/probe --no-verify
 """
 from __future__ import annotations
 
@@ -34,25 +37,34 @@ import time
 import urllib.error
 import urllib.request
 
+DEFAULT_REPO = "wyv202011y/cogcraft-launcher"
 SITE_ROOT = "/www/wwwroot/www.cogcraft.top/client"   # 默认值，--site-root 可覆盖（演练用）
-# 与 tools/publish_launcher_meta.py 的 PLATFORM_DIRS 保持一致：站点就是这套目录
-ASSET_DIRS = {
-    "cogcraft-windows-x64.zip": "windows",
-    "cogcraft-mac-arm64.zip": "macos",
-    "cogcraft-mac-x64.zip": "macos",
-    "cogcraft-linux-x64.zip": "linux",
+
+# 下载代理，按顺序当候选地址。**第一条是首选。**
+# 2026-12-06 实测（家里那台机器）：cdn.gh-proxy.com 全量 4.3MB/s、
+# ghfast.top 1.5MB/s 且稳定、gh-proxy.com 主域名忽快忽慢（35KB/s ~ 537KB/s）。
+# 所以主用 cdn 子域，ghfast 第二层，hk 节点第三层，直连 GitHub 保底。
+PROXIES = [
+    "https://cdn.gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://hk.gh-proxy.com/",
+]
+
+ASSETS = {
+    "windows-x64": "cogcraft-windows-x64.zip",
+    "macos-arm64": "cogcraft-mac-arm64.zip",
 }
 STABLE_TAG = re.compile(r"^v\d+\.\d+\.\d+-\d{8}$")
 META_URL = "https://www.cogcraft.top/client/launcher/latest.json"
 
 
 def die(msg: str) -> None:
-    print(f"[deploy] ✗ {msg}", file=sys.stderr)
+    print(f"[release] ✗ {msg}", file=sys.stderr)
     raise SystemExit(1)
 
 
 def run(cmd: list[str], dry: bool) -> None:
-    print("[deploy] $ " + " ".join(shlex.quote(c) for c in cmd))
+    print("[release] $ " + " ".join(shlex.quote(c) for c in cmd))
     if dry:
         return
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -62,40 +74,65 @@ def run(cmd: list[str], dry: bool) -> None:
         print(p.stdout.strip()[-800:])
 
 
-def keep_min_supported() -> str:
-    """沿用线上已有的 min_supported —— 自动发布不该顺手把玩家强制升级。"""
+def http_status(url: str, method: str = "HEAD", timeout: float = 25.0) -> int:
+    req = urllib.request.Request(url, method=method)
     try:
-        with urllib.request.urlopen(f"{META_URL}?t={int(time.time())}", timeout=10) as r:
-            cur = json.load(r)
-        return str(cur.get("min_supported") or "")
-    except Exception as e:                      # 拿不到就当没设过，绝不因此中断发布
-        print(f"[deploy] 读线上 min_supported 失败（当空处理）：{e}")
-        return ""
-
-
-def http_head(url: str) -> int:
-    req = urllib.request.Request(url, method="HEAD")
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
     except Exception as e:
-        print(f"[deploy] HEAD {url} 异常：{e}")
+        print(f"[release] 请求失败 {url[:70]}…：{e}")
         return 0
+
+
+def probe(url: str) -> int:
+    """这个地址现在能不能下。HEAD 不被支持时退化成「取 1 个字节」。
+
+    代理节点常常对 HEAD 返回 405/403，却完全支持 GET+Range —— 用 HEAD 判死会误杀。
+    """
+    code = http_status(url)
+    if code in (200, 206):
+        return code
+    req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            r.read(1)
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception as e:
+        print(f"[release] 取字节失败 {url[:70]}…：{e}")
+        return 0
+
+
+def keep_min_supported() -> str:
+    """沿用线上已有的 min_supported —— 自动发布不该顺手把玩家强制升级。"""
+    try:
+        with urllib.request.urlopen(f"{META_URL}?t={int(time.time())}", timeout=10) as r:
+            return str(json.load(r).get("min_supported") or "")
+    except Exception as e:
+        print(f"[release] 读线上 min_supported 失败（当空处理）：{e}")
+        return ""
+
+
+def candidates(asset: str, tag: str, repo: str) -> list[str]:
+    """一个包的候选地址：代理若干个 + GitHub 直连。顺序就是兜底顺序。"""
+    gh = f"https://github.com/{repo}/releases/download/{tag}/{asset}"
+    return [p + gh for p in PROXIES] + [gh]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--zip-dir", default="dist")
+    ap.add_argument("--zip-dir", default="dist", help="CI 产物目录（只用来算 size/sha）")
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--repo", default=DEFAULT_REPO)
     ap.add_argument("--version", default="", help="留空则读 app.py 的 VERSION")
     ap.add_argument("--notes", default="", help="多条用 | 分隔")
     ap.add_argument("--min-supported", default=None,
                     help="不给 = 沿用线上值；给空串 = 明确清掉强制升级")
     ap.add_argument("--dry-run", action="store_true")
-    # 下面两个只为「演练」存在：把目标换成临时目录/关掉公网自检，
-    # 就能在不碰玩家链路的前提下把上传 + 元数据跑一遍真流程。
+    # 下面两个只为演练存在：目标换成临时目录、关掉公网自检
     ap.add_argument("--site-root", default=SITE_ROOT,
                     help="默认线上 client 目录；演练时给 /tmp/xxx")
     ap.add_argument("--no-verify", action="store_true", help="跳过公网自检（仅演练用）")
@@ -103,87 +140,91 @@ def main() -> int:
 
     tag = args.tag.strip()
     if not STABLE_TAG.match(tag):
-        print(f"[deploy] 跳过：{tag} 不是稳定版 tag（demo/预发布不推自更新）")
+        print(f"[release] 跳过：{tag} 不是稳定版 tag（demo/预发布不推自更新）")
         return 0
 
     version = args.version.strip()
     if not version:
-        src = open("app.py", encoding="utf-8").read()
-        m = re.search(r'^VERSION\s*=\s*"([^"]+)"', src, re.M)
+        m = re.search(r'^VERSION\s*=\s*"([^"]+)"', open("app.py", encoding="utf-8").read(), re.M)
         if not m:
             die("app.py 里找不到 VERSION")
         version = m.group(1)
 
-    zips = sorted(
-        os.path.join(args.zip_dir, n) for n in os.listdir(args.zip_dir)
-        if n in ASSET_DIRS and n.endswith(".zip")
-    )
-    if not zips:
-        die(f"{args.zip_dir} 下没有可发布的包")
-    missing = [n for n in ("cogcraft-windows-x64.zip", "cogcraft-mac-arm64.zip")
-               if not os.path.exists(os.path.join(args.zip_dir, n))]
+    # 两个平台必须都在本地产物里：宁可整条红掉，也不发半套更新
+    missing = [a for a in ASSETS.values() if not os.path.exists(os.path.join(args.zip_dir, a))]
     if missing:
-        die(f"缺平台的包：{'、'.join(missing)}（宁可整条红掉，也不发半套更新）")
+        die(f"缺平台的包：{'、'.join(missing)}")
 
     host = os.environ.get("HK2_HOST", "")
     user = os.environ.get("HK2_USER", "root")
     key = os.environ.get("HK2_KEY", "")
     if not args.dry_run and not host:
-        die("没给 HK2_HOST，无法上传")
-    ssh_base = ["ssh", "-i", key, "-o", "IdentitiesOnly=yes",
-                "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes"]
-    if not key:
-        ssh_base = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
+        die("没给 HK2_HOST，无法上传 latest.json")
+    ssh_base = ["ssh"] + (["-i", key, "-o", "IdentitiesOnly=yes"] if key else []) + [
+        "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes"]
+    scp_base = ["scp"] + (["-i", key, "-o", "IdentitiesOnly=yes"] if key else []) + [
+        "-o", "StrictHostKeyChecking=accept-new"]
 
-    # 1) 先传包。放到「稳定版固定位置」，客户端 URL 永远是这个，不用跟着版本变。
-    for z in zips:
-        d = ASSET_DIRS[os.path.basename(z)]
-        run(ssh_base + [f"{user}@{host}",
-                        f"mkdir -p {args.site_root}/{d} && chown -R www:www {args.site_root}/{d}"],
-            args.dry_run)
-        run(["scp", "-i", key, "-o", "IdentitiesOnly=yes",
-             "-o", "StrictHostKeyChecking=accept-new",
-             z, f"{user}@{host}:{args.site_root}/{d}/"], args.dry_run)
-        # 传完把属主交给 www：nginx 跑在 www 下，root 属主的文件虽然也读得到，
-        # 但和站点里其它文件保持一致，省得以后排查权限时多一个例外
-        run(ssh_base + [f"{user}@{host}",
-                        f"chown www:www {args.site_root}/{d}/{os.path.basename(z)} && "
-                        f"chmod 644 {args.site_root}/{d}/{os.path.basename(z)}"], args.dry_run)
-
-    # 2) 生成 latest.json（版本号以 app.py VERSION 为准，--site-layout 拼站点地址）
+    # 1) 生成元数据（size/sha 从本地产物现算；地址是代理拼接）
+    meta_path = os.path.join(args.zip_dir, "latest.json")
+    meta_cmd = [sys.executable, "tools/publish_launcher_meta.py",
+                "--zip-dir", args.zip_dir, "--tag", tag,
+                "--version", version, "--channel", "stable", "--out", meta_path]
+    for pk, asset in ASSETS.items():
+        meta_cmd += ["--url-override", f"{pk}={candidates(asset, tag, args.repo)[0]}"]
     min_sup = args.min_supported
     if min_sup is None:
-        min_sup = keep_min_supported() if not args.dry_run else ""
-    meta_cmd = [sys.executable, "tools/publish_launcher_meta.py",
-                "--zip-dir", args.zip_dir, "--site-layout", "--tag", tag,
-                "--version", version, "--channel", "stable",
-                "--out", os.path.join(args.zip_dir, "latest.json")]
+        min_sup = "" if args.dry_run else keep_min_supported()
     if args.notes:
         meta_cmd += ["--notes", args.notes]
     if min_sup:
         meta_cmd += ["--min-supported", min_sup]
     run(meta_cmd, args.dry_run)
 
-    # 3) 元数据最后落地 —— 顺序保证「看到更新提示时包一定已经在了」
-    run(ssh_base + [f"{user}@{host}",
-                    f"mkdir -p {args.site_root}/launcher && chown -R www:www {args.site_root}/launcher"],
-        args.dry_run)
-    run(["scp", "-i", key, "-o", "IdentitiesOnly=yes",
-         "-o", "StrictHostKeyChecking=accept-new",
-         os.path.join(args.zip_dir, "latest.json"),
-         f"{user}@{host}:{args.site_root}/launcher/latest.json"], args.dry_run)
-    run(ssh_base + [f"{user}@{host}",
-                    f"chown www:www {args.site_root}/launcher/latest.json && "
-                    f"chmod 644 {args.site_root}/launcher/latest.json"], args.dry_run)
+    # 2) 给每个平台补 urls（候选地址列表）。url 永远等于第一条 —— 老客户端只认 url
+    if not args.dry_run:
+        meta = json.load(open(meta_path, encoding="utf-8"))
+        for pk, p in (meta.get("platforms") or {}).items():
+            urls = candidates(ASSETS[pk], tag, args.repo)
+            p["urls"] = urls
+            p["url"] = urls[0]
+        json.dump(meta, open(meta_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        print(f"[release] ✓ latest.json：{version} / {tag} / "
+              f"{len(meta['platforms'])} 个平台 / 每平台 {len(PROXIES) + 1} 条地址")
 
     if args.dry_run:
-        print("[deploy] dry-run 结束，未改任何线上文件")
-        return 0
-    if args.no_verify:
-        print(f"[deploy] ✓ 已上传 {version}（{tag}）到 {args.site_root}，公网自检已跳过")
+        print("[release] dry-run 结束，未改任何线上文件")
         return 0
 
-    # 4) 公网自检：元数据能读到、版本对得上、两个包都能 206 续传
+    # 3) 先确认包真的能下 —— 按候选顺序试，有一条通就算过。
+    #    不单测 GitHub 直连：CI 之外的机器（比如家里这台）经常连不上 GitHub，
+    #    但代理通就行，客户端本来也是先走代理。
+    for pk, asset in ASSETS.items():
+        codes = []
+        for u in candidates(asset, tag, args.repo):
+            c = probe(u)
+            codes.append(c)
+            if c in (200, 206):
+                break
+        if not any(c in (200, 206) for c in codes):
+            die(f"{asset} 所有地址都下不了：{list(zip(candidates(asset, tag, args.repo), codes))}")
+        print(f"[release] ✓ {asset} 可下载（前 {len(codes)} 条里第 {len(codes)} 条通，"
+              f"候选共 {len(PROXIES) + 1} 条）")
+
+    # 4) 再传那个几 KB 的入口文件
+    run(ssh_base + [f"{user}@{host}",
+                    f"mkdir -p {args.site_root}/launcher && chown -R www:www {args.site_root}/launcher"],
+        False)
+    run(scp_base + [meta_path, f"{user}@{host}:{args.site_root}/launcher/latest.json"], False)
+    run(ssh_base + [f"{user}@{host}",
+                    f"chown www:www {args.site_root}/launcher/latest.json && "
+                    f"chmod 644 {args.site_root}/launcher/latest.json"], False)
+
+    if args.no_verify:
+        print(f"[release] ✓ 已发布 {version}（{tag}）到 {args.site_root}，公网自检已跳过")
+        return 0
+
+    # 5) 公网自检：元数据版本对、每个平台的候选地址至少有一条能下
     time.sleep(2)
     try:
         with urllib.request.urlopen(f"{META_URL}?t={int(time.time())}", timeout=20) as r:
@@ -193,11 +234,18 @@ def main() -> int:
     if live.get("version") != version:
         die(f"公网版本是 {live.get('version')}，应为 {version}（缓存？路径错？）")
     for pk, p in (live.get("platforms") or {}).items():
-        code = http_head(p.get("url", ""))
-        if code not in (200, 206):
-            die(f"{pk} 的包公网不可用（HEAD {code}）：{p.get('url')}")
-        print(f"[deploy] ✓ {pk} {p.get('size')}B {p.get('sha256','')[:12]}… HEAD {code}")
-    print(f"[deploy] ✓ 已发布 {version}（{tag}）")
+        urls = p.get("urls") or [p.get("url")]
+        codes = []
+        for u in urls:
+            c = probe(u)
+            codes.append(c)
+            if c in (200, 206):
+                break
+        if not any(c in (200, 206) for c in codes):
+            die(f"{pk} 所有下载地址都不可用：{list(zip(urls, codes))}")
+        print(f"[release] ✓ {pk} {p.get('size')}B {str(p.get('sha256',''))[:12]}… "
+              f"候选 {len(urls)} 条，前 {len(codes)} 条可达")
+    print(f"[release] ✓ 已发布 {version}（{tag}）")
     return 0
 
 

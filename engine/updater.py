@@ -136,8 +136,12 @@ def check(meta: dict, current: str, key: str | None = None,
     plats = meta.get("platforms") or {}
     pkg = plats.get(key) or {}
     if pkg.get("url"):
+        # urls = 同一份包的多条下载地址（代理优先、直连兜底）。
+        # 老客户端只认 url，所以 url 永远是第一条，不能省。
+        cands = [pkg["url"]] + [u for u in (pkg.get("urls") or []) if u != pkg["url"]]
         out["pkg"] = {
             "url": pkg["url"],
+            "urls": cands,
             "size": int(pkg.get("size") or 0),
             "sha256": (pkg.get("sha256") or "").lower(),
         }
@@ -162,35 +166,59 @@ def sha256_of_file(path: str, chunk: int = 1 << 20) -> str:
 def download_pkg(pkg: dict, dest_dir: str, progress=None) -> str:
     """把更新包下到 dest_dir，校验 sha256 + 字节数，返回本地路径。
 
-    校验失败删掉半成品并抛异常 —— 绝不把没验过的包留给安装环节。
+    多个地址按 pkg["urls"] 顺序依次试：代理挂了/限速了就换下一条，直连保底。
+    每条地址都自己 risetime 重试，全失败才抛 —— 报错里带上每条的原因，
+    玩家把日志发过来就知道是「所有源都不通」还是「包本身对不上」。
+
+    校验失败立刻删半成品：绝不把没验过的包留给安装环节。
     """
     import net
-    url = pkg.get("url")
-    if not url:
+    urls = [u for u in (pkg.get("urls") or []) if u] or ([pkg.get("url")] if pkg.get("url") else [])
+    if not urls:
         raise ValueError("更新包没有下载地址")
     os.makedirs(dest_dir, exist_ok=True)
-    name = os.path.basename(url.split("?")[0]) or "update.zip"
+    name = os.path.basename(urls[0].split("?")[0]) or "update.zip"
     dest = os.path.join(dest_dir, name)
-    if os.path.exists(dest):
-        os.remove(dest)
-
-    if progress:
-        progress(0.0, "开始下载更新包…")
-    net.download_to(url, dest, timeout=300.0, retries=3)
-    size = os.path.getsize(dest)
 
     want_size = int(pkg.get("size") or 0)
-    if want_size and size != want_size:
-        os.remove(dest)
-        raise ValueError(f"更新包大小不符：期望 {want_size} 实际 {size}")
     want_sha = (pkg.get("sha256") or "").lower()
-    if want_sha:
-        if progress:
-            progress(0.9, "校验更新包…")
-        got = sha256_of_file(dest)
-        if got != want_sha:
+    fails = []
+    for i, url in enumerate(urls, 1):
+        if os.path.exists(dest):
             os.remove(dest)
-            raise ValueError(f"更新包校验失败：期望 {want_sha[:12]}… 实际 {got[:12]}…")
+        tag = f"[{i}/{len(urls)}] {url.split('//', 1)[-1][:60]}"
+        try:
+            if progress:
+                progress(0.0, f"开始下载更新包…{tag}" if len(urls) > 1 else "开始下载更新包…")
+            net.download_to(url, dest, timeout=300.0, retries=2)
+            size = os.path.getsize(dest)
+            if want_size and size != want_size:
+                raise ValueError(f"大小不符：期望 {want_size} 实际 {size}")
+            if want_sha:
+                if progress:
+                    progress(0.9, "校验更新包…")
+                got = sha256_of_file(dest)
+                if got != want_sha:
+                    raise ValueError(f"校验失败：期望 {want_sha[:12]}… 实际 {got[:12]}…")
+        except Exception as e:
+            fails.append(f"{tag} → {e}")
+            if os.path.exists(dest):
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+            continue
+        if progress:
+            progress(1.0, f"更新包已就绪（{size / 1048576:.1f} MB）")
+        return dest
+
+    if os.path.exists(dest):
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+    raise ValueError("更新包下载失败，换了 " + str(len(urls)) + " 个地址都不行：\n" + "\n".join(fails))
+
     if progress:
         progress(1.0, f"更新包已就绪（{size / 1048576:.1f} MB）")
     return dest

@@ -98,7 +98,7 @@ jobs:
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "${{ secrets.HK2_SSH_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-      - name: 上传包 + 写 latest.json
+      - name: 写 latest.json（包由 GitHub Release 托管，站点只放这个几 KB 的入口）
         if: steps.gate.outputs.stable == '1'
         env:
           HK2_HOST: ${{ secrets.HK2_HOST }}

@@ -161,6 +161,13 @@ STATES = {
       " st.installed=false; st.pending={files:0,bytes:0,removed:0,verified:0,trusted:0};"
       " render(st); });", "?mock=1"),
 
+    # 文件齐、但 mods/ 里有同族旧 jar（实测 tacz 1.0.5 与 1.2.0 并存）——
+    # 按钮必须变成「开始准备 (清理 N 个旧文件)」，否则带着旧模组进服只会「连接已丢失」
+    "26-旧模组-待清理": (
+      "MOCK_API.state().then(function(st){ S=st;"
+      " st.installed=true; st.pending={files:0,bytes:0,removed:2,verified:230,trusted:0};"
+      " render(st); });", "?mock=1"),
+
     # ── 下载详情 ──
     "12-下载详情": ("""
       resetSteps(); window.__busy();

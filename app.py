@@ -1591,6 +1591,25 @@ class Api:
         # （2026-12-06 实测）。日志里留一行目录，下次再有人报错一眼看出读的哪边。
         gd_launch = self.game_dir()
         self._log(f"[launch] 资源目录={gd_launch} 加载器={loader_id}")
+
+        # 旧版本模组没清干净就不许进游戏。清单的 delete 只认「发布时知道的老名字」，
+        # 玩家机器上更早的版本（实测 tacz 1.0.5）没人删，就一直躺在 mods/ 里：
+        # 进服表现是「连接已丢失 / 客户端希望 1.0.5 的载荷，但服务器端希望
+        # 1.2.0-port-trial.2」，玩家根本看不出是模组版本的事。
+        try:
+            _v = manifest_mod.pick_variant(
+                mf_now, self.resolve_variant_id(mf=mf_now))
+            stale = manifest_mod.stale_same_family(_v, gd_launch)
+        except Exception as e:
+            stale = []
+            self._log(f"[launch] 旧版本模组检查跳过（{e}）")
+        if stale:
+            names = "、".join(os.path.basename(x) for x in stale[:3])
+            self._log(f"[launch] 拦下启动：mods/ 有旧版本模组 {names}")
+            self.emit("error", {
+                "text": f"客户端里有旧版本的模组（{names}），"
+                        f"先点「开始准备」清理掉再进游戏"})
+            return
         cmd, _merged = build_command(
             gd_launch, loader_id, java,
             {"player_name": cred["player_name"],

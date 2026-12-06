@@ -566,6 +566,12 @@ class Pipeline:
             except Exception:
                 pass
 
+        # 同族旧版本（清单只认发布时知道的老名字，玩家机器上更早的版本靠这一步兜住）
+        stale = plan.get("stale") or []
+        if stale:
+            self._log("[files] 清理同族旧版本 %d 个：%s"
+                      % (len(stale), "、".join(os.path.basename(x) for x in stale[:6])))
+
         if not total:
             self._emit(Step.FILES, 1.0,
                        f"全部就绪（{len(plan['ready'])} 个文件已校验）")

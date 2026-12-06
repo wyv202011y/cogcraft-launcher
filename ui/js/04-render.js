@@ -80,14 +80,19 @@ function render(st){
   // 不在模组文件清单里。以前只看文件数，就出现「进入游戏」一点报
   // [Errno 2] ...json 的情况（.app 被复制、或上一轮装到一半断掉）。
   const needLoader = st.installed === false;
+  // mods/ 里同族多出来的旧 jar（比如 tacz 1.0.5 和 1.2.0 并存）也要先清：
+  // 不清就会带着旧版本进服，服端只回一句「连接已丢失」，看不出是模组版本不对。
+  const needClean = (pending.removed || 0) > 0;
   busy = false;
-  if (pending.files > 0 || needLoader) {
+  if (pending.files > 0 || needLoader || needClean) {
     ready = false;
     $('btnMain').textContent = pending.files > 0
-      ? '开始准备 (' + pending.files + ' 个文件)' : '开始准备';
+      ? '开始准备 (' + pending.files + ' 个文件)'
+      : (needClean ? '开始准备 (清理 ' + pending.removed + ' 个旧文件)' : '开始准备');
     setBar('fill'); $('barFill').style.width = '0%';
     $('pText').textContent = pending.files > 0
-      ? '需要下载 ' + fmtBytes(pending.bytes) : '还差游戏组件没装好';
+      ? '需要下载 ' + fmtBytes(pending.bytes)
+      : (needClean ? '有旧版本的模组要清理' : '还差游戏组件没装好');
     $('pPct').textContent = '';
     $('btnMain').disabled = false;
     $('pill').className = 'pill'; $('pill').textContent = '待准备';

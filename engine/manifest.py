@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
 SCHEMA_VERSION = 1
@@ -331,6 +332,64 @@ def plan_sync(variant: dict, game_dir: str, verify_hash: bool = True,
         if os.path.exists(dest):
             delete.append(rel)
 
+    # ── 同族旧版本清场 ──
+    # 模组换版本常常要改文件名（tacz 1.1.8 → 1.2.0、DH 3.3.3 → 3.4.0）。清单里的
+    # delete 只覆盖「发布时知道的老名字」，玩家机器上更早的版本（比如 1.0.5）没人管，
+    # 就会一直躺在 mods/ 里：轻则 NeoForge 报 duplicate mod，重则像 2026-12-06 那次
+    # ——客户端私服握手报「客户端希望 1.0.5 的载荷，服务器希望 1.2.0-port-trial.2」。
+    #
+    # 规则：按「文件名里第一个版本号之前的部分」归族，同族里只要不是清单指定的那一个，
+    # 一律算旧版本。只动 mods/ 顶层的 .jar，只动「本清单确实管着这个族」的情况。
+    stale = stale_same_family(variant, game_dir)
+    for rel in stale:
+        if rel not in delete:
+            delete.append(rel)
+
     return {"download": download, "ready": ready, "delete": delete,
             "bytes_needed": bytes_needed, "hashed": hashed, "trusted": trusted,
-            "errors": errors}
+            "errors": errors, "stale": stale}
+
+
+_VER_RE = re.compile(r"\d+\.\d+")
+
+
+def _jar_family(name: str) -> str:
+    """tacz-neoforge-1.21.1-1.2.0-hotfix.jar → tacz-neoforge-
+
+    取第一个版本号之前的部分当族名。mods 目录里同族只该有一个 jar。
+    """
+    m = _VER_RE.search(name)
+    if not m or m.start() == 0:
+        return ""
+    return name[:m.start()].rstrip("-_ .").lower()
+
+
+def stale_same_family(variant: dict, game_dir: str) -> list[str]:
+    """mods/ 里同一模组的其它版本（清单只管一个，其余都算旧）。"""
+    shipped = {}
+    for f in variant.get("files", []):
+        rel = (f.get("path") or "").lstrip("/").replace("\\", "/")
+        if not rel.startswith("mods/") or "/" in rel[len("mods/"):]:
+            continue
+        name = rel[len("mods/"):]
+        if not name.lower().endswith(".jar"):
+            continue
+        fam = _jar_family(name)
+        if fam:
+            shipped[fam] = name
+    if not shipped:
+        return []
+    mods_dir = os.path.join(game_dir, "mods")
+    if not os.path.isdir(mods_dir):
+        return []
+    out = []
+    for name in sorted(os.listdir(mods_dir)):
+        if not name.lower().endswith(".jar"):
+            continue
+        fam = _jar_family(name)
+        if not fam or fam not in shipped:
+            continue
+        if name == shipped[fam]:
+            continue
+        out.append(f"mods/{name}")
+    return out

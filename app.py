@@ -487,6 +487,23 @@ class Api:
         # 不会再和同盘别的安装撞名。
         return base.rstrip("/\\") + "-test"
 
+    def loader_ready(self) -> bool:
+        """模组加载器装好了没有（版本 json 在不在）。
+
+        界面以前只看「模组文件齐不齐」就判定“已就绪”，于是出现一种很难查的状态：
+        文件都在、加载器没装，按钮写「进入游戏」，一点就是
+        [Errno 2] No such file or directory: .../versions/neoforge-xxx.json。
+        这多半发生在 .app 被复制/搬动、或上一轮安装在中途断掉之后。
+        """
+        mf = self.effective_manifest() or {}
+        ml = mf.get("modloader") or {}
+        ver = str(ml.get("version") or "").strip()
+        if not ver:
+            return True          # 清单没给加载器（原版客户端）就别拦人
+        vid = f"{ml.get('type') or 'neoforge'}-{ver}"
+        j = os.path.join(self.game_dir(), "versions", vid, f"{vid}.json")
+        return os.path.exists(j)
+
     def variant_family(self) -> str:
         """玩家选的「系列」：full / simple（测试变体 id 里存的也只是系列）。"""
         v = (self.settings.get("variant") or "").strip()
@@ -702,6 +719,7 @@ class Api:
             },
             "app_version": VERSION,
             "mode": self.mode(),
+            "installed": self.loader_ready(),
             "tier": self.tier(),
             "game_dir": self.game_dir(),
             # 只有 Windows 支持改资源位置（macOS 的资源放在 .app 里，保持老逻辑）
@@ -1440,6 +1458,11 @@ class Api:
             # 别用统一话术盖掉 —— 玩家得知道到底是没绑还是没登录。
             reason = st.get("error") or "还没绑定 QQ，把引导里的绑定做完再启动游戏。"
             return {"ok": False, "error": reason}
+        if not self.loader_ready():
+            # 文件和加载器是两件事：这里缺的是加载器。直接构建命令只会抛
+            # [Errno 2] 加一串 .app 内部路径，玩家看不懂也不知道该点哪。
+            self._log("[launch] 加载器没装好，先补齐再启动")
+            return self.start()
         if not self._busy.acquire(blocking=False):
             return {"ok": False, "error": "任务已在进行中"}
         try:

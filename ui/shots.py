@@ -154,6 +154,13 @@ STATES = {
     "24-引导-确认":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(5); });",
                       "?mock=1&onboard=1"),
 
+    # 文件都齐了但加载器没装（.app 被复制 / 上一轮装到一半断）—— 按钮必须是「开始准备」，
+    # 不能是「进入游戏」（以前点了就是 [Errno 2] ...json）
+    "19-缺组件-待准备": (
+      "MOCK_API.state().then(function(st){ S=st;"
+      " st.installed=false; st.pending={files:0,bytes:0,removed:0,verified:0,trusted:0};"
+      " render(st); });", "?mock=1"),
+
     # ── 下载详情 ──
     "12-下载详情": ("""
       resetSteps(); window.__busy();

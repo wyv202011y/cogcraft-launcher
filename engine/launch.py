@@ -65,6 +65,11 @@ def library_path(lib) -> str:
 
 def load_version(game_dir: str, version_id: str) -> dict:
     p = os.path.join(game_dir, "versions", version_id, f"{version_id}.json")
+    if not os.path.exists(p):
+        # 原始 Errno 2 只会甩出一串 .app 内部路径，玩家看不懂。
+        # 这里翻译成「该点哪里」——上层看到缺文件会自动转去安装流程。
+        raise FileNotFoundError(
+            f"客户端组件缺失：{version_id}（{p}）。点「开始准备」会先补齐再启动。")
     with open(p) as f:
         return json.load(f)
 

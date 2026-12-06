@@ -89,7 +89,8 @@ function mockApi(){
         "-XX:MaxGCPauseMillis=200","-XX:G1NewSizePercent=30","-XX:G1HeapRegionSize=8M",
         "-XX:+UseStringDeduplication","-Djava.net.preferIPv4Stack=true"]
     },
-    pending:{files:138, bytes:450604655},
+    installed: true,
+      pending:{files:138, bytes:450604655},
     server:{name:"像素工坊", address:"cogcraft.top:25565", auto_join:true},
     manifest_error:null, offline:false,
     java:{path:"C:\\cogcraft\\runtime\\bin\\java.exe", bundled:true},

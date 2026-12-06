@@ -76,16 +76,22 @@ function render(st){
 
   // 按钮状态
   const pending = st.pending || { files: 0, bytes: 0 };
+  // 文件齐了 ≠ 能进游戏：加载器（versions/neoforge-xxx）是安装器写的，
+  // 不在模组文件清单里。以前只看文件数，就出现「进入游戏」一点报
+  // [Errno 2] ...json 的情况（.app 被复制、或上一轮装到一半断掉）。
+  const needLoader = st.installed === false;
   busy = false;
-  if (pending.files > 0) {
+  if (pending.files > 0 || needLoader) {
     ready = false;
-    $('btnMain').textContent = '开始准备 (' + pending.files + ' 个文件)';
+    $('btnMain').textContent = pending.files > 0
+      ? '开始准备 (' + pending.files + ' 个文件)' : '开始准备';
     setBar('fill'); $('barFill').style.width = '0%';
-    $('pText').textContent = '需要下载 ' + fmtBytes(pending.bytes);
+    $('pText').textContent = pending.files > 0
+      ? '需要下载 ' + fmtBytes(pending.bytes) : '还差游戏组件没装好';
     $('pPct').textContent = '';
     $('btnMain').disabled = false;
     $('pill').className = 'pill'; $('pill').textContent = '待准备';
-    $('tbState').textContent = '就绪';
+    $('tbState').textContent = '待准备';
   } else {
     ready = true;
     $('btnMain').textContent = '进入游戏';

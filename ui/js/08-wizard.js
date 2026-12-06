@@ -3,12 +3,10 @@
 
 'use strict';
 
-const WNAME = ['欢迎', '登录账号', '硬件检测', '选择版本', '绑定 QQ', '加入交流群', '准备就绪'];
+const WNAME = ['欢迎', '登录账号', '硬件检测', '选择版本', '加入交流群', '绑定 QQ', '准备就绪'];
 let authMode = 'login';   // 'login' | 'register'，登录步内部切换用
 // 群信息：与官网导航栏同源（463960828），改群时这里和站上一起改
 const QQ_GROUP = '463960828';
-// 绑定用的 QQ 机器人（LLOneBot 登录号）。私聊发码也认，所以不强制进群。
-const BOT_QQ = '3776084268';
 const QQ_URL = 'https://qm.qq.com/q/xqjGbFAQIU';
 const LAST = WNAME.length - 1;
 // 服务器用这个 ID 认人，所以规则跟 Minecraft 用户名一致，额外允许中文
@@ -130,11 +128,12 @@ function renderWizard(){
     }
   }
 
-  if (wStep === 4){
+  if (wStep === 5){
     body.innerHTML =
       '<div class="wsec">绑定你的 QQ</div>' +
-      '<div class="wsub">绑好之后，开服通知、活动、出问题找人，都能直接联系到你。<br>' +
-        '<span style="color:var(--t-dim)">这一步必须完成 —— 绑好才能进服务器。</span></div>' +
+      '<div class="wsub">把下面这行整条发到群里，机器人认出来就会给你绑上。<br>' +
+        '<span style="color:var(--t-dim)">这一步必须完成 —— 绑好才能进服务器；' +
+        '群里不会有人回复，结果直接看这个窗口。</span></div>' +
       '<div class="bindarea" id="bindArea"><div class="bindwait">正在获取验证码…</div></div>';
     fillBindArea();
   }
@@ -192,9 +191,9 @@ function renderWizard(){
     });
   }
 
-  if (wStep === 5){
+  if (wStep === 4){
     body.innerHTML =
-      '<div class="wsec">加个交流群</div>' +
+      '<div class="wsec">先加群，再绑定</div>' +
       '<div class="qqbox">' +
         '<div class="qqtop"><span class="qqq">QQ</span>' +
           '<div><div class="qqn">像素工坊 · 玩家交流群</div>' +
@@ -207,8 +206,8 @@ function renderWizard(){
         '<div class="qqhint" id="qqHint"></div>' +
       '</div>' +
       '<div class="wsub" style="margin-top:16px">' +
-        '进群主要是图个方便：人多，出问题喊一声就有人应。<br>' +
-        '<span style="color:var(--t-dim)">这一步可以跳过 —— 不加群也能安装、进服、绑定 QQ。</span></div>';
+        '绑定 QQ 这一步要在群里完成，所以得先进群。<br>' +
+        '<span style="color:var(--t-dim)">群号可以用上面的「复制群号」去搜，也可以直接点「打开加群页」。</span></div>';
     bindQQStep();
   }
 

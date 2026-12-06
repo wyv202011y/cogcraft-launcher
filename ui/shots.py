@@ -129,13 +129,14 @@ STATES = {
     "11-引导-选版本":  ("MOCK_API.state().then(function(st){ S=st; window.__wiz(3); });",
                       "?mock=1&onboard=1"),
     # 绑定步要求已登录，否则只显示「这一步需要先登录账号」
-    "22-引导-绑定QQ": (
+    # 加群(4) 在绑定(5) 之前：绑定要在群里发码
+    "22-引导-加群":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(4); });",
+                      "?mock=1&onboard=1"),
+    "23-引导-绑定QQ": (
                       "MOCK_API.state().then(function(st){"
                       " S=st;"
                       " S.auth=Object.assign({}, S.auth, {logged_in:true, player_name:'Wangyingbo'});"
-                      " window.__wiz(4); });", "?mock=1&onboard=1"),
-    "23-引导-加群":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(5); });",
-                      "?mock=1&onboard=1"),
+                      " window.__wiz(5); });", "?mock=1&onboard=1"),
     # 已登录分支：这页原来写着「点下面的『退出登录』」但按钮根本不存在
     "25-引导-已登录": (
                       "MOCK_API.state().then(function(st){"

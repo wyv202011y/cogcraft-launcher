@@ -73,8 +73,8 @@ def make_pipe(tmp, calls, codes, install_ok_on=None):
     os.makedirs(cache, exist_ok=True)
     open(os.path.join(cache, f"{p.loader_id}-installer.jar"), "wb").write(b"")
     import patch_installer as pi
-    pi.patch_installer = lambda src, dst, primary="site": (
-        open(dst, "wb").write(b"") or {"files_patched": [], "site": 0})
+    pi.patch_installer = lambda src, dst, primary="mirror": (
+        open(dst, "wb").write(b"") or {"files_patched": [], "mirror": 0})
     return p
 
 
@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ok, err = False, str(e)
     check("最终成功", ok, err[:200])
     check("一共跑了 3 次安装器", len(calls) == 3, calls)
-    check("第 1、2 次用自托管 jar", all("installer-site.jar" in c[0] for c in calls[:2]), calls)
+    check("第 1、2 次用构件镜像 jar", all("installer-mirror.jar" in c[0] for c in calls[:2]), calls)
     check("第 3 次换 bmclapi 兜底 jar", "installer-bmcl.jar" in calls[2][0], calls)
 
 print("== 三次全失败：报错要能指导玩家 ==")

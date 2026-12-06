@@ -34,6 +34,7 @@ import pipeline as pipeline_mod  # noqa: E402
 import bench as bench_mod  # noqa: E402
 import updater as updater_mod  # noqa: E402
 import selfupdate as selfupdate_mod
+import shutdown as shutdown_mod
 import auth as auth_mod  # noqa: E402  # noqa: E402
 
 APP_NAME = "cogcraft"
@@ -370,6 +371,11 @@ class Api:
         self.su_state: dict = {"phase": "idle", "pct": 0.0, "text": "", "ready": False,
                                "version": "", "error": None}
         self._su_thread: threading.Thread | None = None
+        # 退出通道：窗口关闭 / Cmd+Q / 注销关机 / kill 都收敛到这里。
+        # hook 只做「停手」——取消下载、掐掉安装器；真正的退出由这个模块自己完成。
+        shutdown_mod.set_logger(self._log)
+        shutdown_mod.add_hook(self._abort)
+        self._log("[quit] 退出通道就绪：窗口关闭 / Cmd+Q / 注销关机 / kill 都会先停手再退")
 
     # ── 日志（用户机器上排障用；>512KB 自动轮转）──
     def _log(self, msg: str):
@@ -1528,9 +1534,25 @@ class Api:
                 pass
 
     def cancel(self) -> dict:
+        """界面上的「取消」：不光置标记，还要把正在跑的安装器掐掉。
+
+        只置标记的话，安装器卡在某个库上没有输出，读 stdout 的循环永远不返回，
+        玩家看到的就是「点了取消没反应」。
+        """
         if self.pipeline:
-            self.pipeline.cancel()
+            self.pipeline.kill()
         return {"ok": True}
+
+    def _abort(self) -> None:
+        """退出时停手（由 shutdown 模块在收到退出指令后调用）。"""
+        p = getattr(self, "pipeline", None)
+        if p is not None:
+            p.kill()
+
+    def _on_closing(self) -> bool:
+        """pywebview 的窗口关闭事件。返回 True = 允许关。"""
+        shutdown_mod.request("窗口关闭")
+        return True
 
     # ── 启动游戏 ──
     def _launch_now(self, java: str):
@@ -1655,6 +1677,10 @@ def main():
         print("缺少 pywebview，开发环境请先 pip install pywebview", file=sys.stderr)
         raise
 
+    # 接管退出信号放在最前面：迁移数据、读配置这些也可能要几秒，
+    # 系统这时要求退出（注销/关机/被 kill）同样得立刻响应。
+    shutdown_mod.install_signals()
+
     # 老版本把数据放在用户目录，新版本搬进 .app：只做一次，失败也只是继续用老位置
     mig = migrate_legacy_data()
     api = Api()
@@ -1697,6 +1723,10 @@ def main():
         js_api=api,
     )
     api.win = win
+    try:
+        win.events.closing += api._on_closing
+    except Exception as e:
+        api._log(f"[quit] 挂窗口关闭事件失败（信号仍然有效）：{e}")
     # 窗口起来之后如果桥接炸了，异常只会打到看不见的 stderr —— 兜住写进日志
     try:
         webview.start(debug=bool(os.environ.get("COGCRAFT_DEBUG")))

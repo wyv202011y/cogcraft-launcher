@@ -168,6 +168,20 @@ class Pipeline:
     def cancel(self):
         self._cancel.set()
 
+    def kill(self) -> None:
+        """退出时用：取消 + 立刻掐掉正在跑的安装器。
+
+        只 set 取消标记是不够的 —— 安装器卡在某个库上时一行输出都没有，
+        读 stdout 的循环永远等不到下一行，进程就永远不响应退出。
+        """
+        self.cancel()
+        p = self._proc
+        if p is not None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
     def _emit(self, step: str, pct: float, msg: str = ""):
         self.progress(step, max(0.0, min(1.0, pct)), msg)
 
@@ -377,14 +391,20 @@ class Pipeline:
             raise PipelineError(f"找不到 Java：{self.java_exe}")
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, encoding="utf-8", errors="replace",
-                                startupinfo=si)
+                                startupinfo=si,
+                                # 自成进程组：退出时 kill 它一个就够，不会连带别的
+                                start_new_session=(sys.platform != "win32"))
+        self._proc = proc
         lines = []
-        for line in proc.stdout:  # type: ignore[union-attr]
-            lines.append(line.rstrip())
-            self._check_cancel()
-            # 安装器不打印百分比，只能按输出行数给一个渐进的假进度
-            self._emit(Step.LOADER, min(0.9, 0.22 + len(lines) * 0.004),
-                       line.strip()[:80] or "安装中…")
+        try:
+            for line in proc.stdout:  # type: ignore[union-attr]
+                lines.append(line.rstrip())
+                self._check_cancel()
+                # 安装器不打印百分比，只能按输出行数给一个渐进的假进度
+                self._emit(Step.LOADER, min(0.9, 0.22 + len(lines) * 0.004),
+                           line.strip()[:80] or "安装中…")
+        finally:
+            self._proc = None
         return proc.wait(), lines
 
     # ────────── 3. 依赖库 ──────────

@@ -295,4 +295,13 @@ function renderVariantPick(st){
     box.appendChild(b);
   });
   box.classList.add('show');
+
+  // 材质包/光影入口只在高配模式出现：流畅版就是为省内存做的，往里塞光影等于自找卡顿。
+  // 测试·高配也算高配（同一个整合包，只是连测试服）；目录跟着后端 game_dir() 走，
+  // 测试模式打开的是 client-test/ 下那两份。
+  const qr = $('quickRes');
+  if (qr){
+    const fam = String(cur || '').replace(/^test-/, '');
+    qr.classList.toggle('show', fam === 'full');
+  }
 }

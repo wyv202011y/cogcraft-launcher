@@ -163,6 +163,13 @@ STATES = {
 
     # 文件齐、但 mods/ 里有同族旧 jar 或玩家自己加的模组（实测 tacz 1.0.5 与 1.2.0 并存）——
     # 按钮必须变成「开始准备 (整理 N 个文件)」，否则带着多余/旧模组进服只会「连接已丢失」
+    # 高配模式主页：版本 chip 下面多一行小字入口「材质包 / 光影」
+    "28-材质光影入口": (
+      "MOCK_API.state().then(function(st){ S=st;"
+      " st.installed=true; st.variant='full';"
+      " st.pending={files:0,bytes:0,removed:0,verified:230,trusted:0};"
+      " render(st); });", "?mock=1"),
+
     "26-多余模组-待整理": (
       "MOCK_API.state().then(function(st){ S=st;"
       " st.installed=true; st.pending={files:0,bytes:0,removed:2,verified:230,trusted:0};"

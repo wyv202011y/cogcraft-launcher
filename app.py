@@ -1127,6 +1127,30 @@ class Api:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
+    def open_game_folder(self, name: str) -> dict:
+        """打开游戏目录下的 resourcepacks / shaderpacks（主页快捷入口用）。
+
+        白名单只放这两个 —— 这个方法是 JS 能调的，别给它留任意路径。
+        目录不存在就先建：玩家点入口往往就是因为想往里放东西。
+        """
+        allow = {"resourcepacks": "材质包", "shaderpacks": "光影"}
+        key = (name or "").strip().lower()
+        if key not in allow:
+            return {"ok": False, "error": "只能打开材质包或光影目录"}
+        path = os.path.join(self.game_dir(), key)
+        try:
+            os.makedirs(path, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(path)          # noqa: S606  (Windows 专用)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as e:
+            self._log(f"[open] 打开 {path} 失败：{e}")
+            return {"ok": False, "error": "系统没让启动器打开文件夹，手动进游戏目录找 " + key}
+        return {"ok": True, "path": path, "label": allow[key]}
+
     def set_variant(self, variant_id: str) -> dict:
         """选版本。四个变体都能直接选，一步到位。
 

@@ -524,6 +524,18 @@ input[type=text]:focus{ border-color:var(--focus-line); }
 .vsel .vc.test{ border-style:dashed; }
 .vsel .vc.test.on{ background:var(--warn); color:var(--warn-ink); border-style:solid; }
 
+
+/* 高配模式的材质包/光影快捷入口：刻意做成小字链接，不做成按钮块 ——
+   它只是「帮你打开文件夹」，不值得占一块版面。 */
+.quickres{ display:none; align-items:center; justify-content:center; gap:9px; margin-top:10px; }
+.quickres.show{ display:flex; }
+.quickres .qr{ font:inherit; font-size:12px; line-height:1.3; padding:1px 0; cursor:pointer;
+  background:none; border:0; border-bottom:1px dashed var(--line2); color:var(--muted2);
+  transition:color .12s, border-color .12s; }
+.quickres .qr:hover{ color:var(--fg2); border-bottom-color:var(--muted); }
+.quickres .qr:focus-visible{ outline:1px solid var(--muted); outline-offset:3px; }
+.quickres .qrsep{ font-size:11px; color:var(--line2); }
+
 .teststrip{ display:none; align-items:center; max-width:100%;
   margin:0 0 12px; padding:5px 10px; border-radius:6px;
   background:var(--strip-bg); border:1px solid var(--strip-line); font-size:11px; color:var(--strip-fg); }

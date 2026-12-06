@@ -64,6 +64,13 @@
       <div class="welcome" id="welcomeLine"></div>
       <!-- 版本选择（Phase 5）：高配/流畅 × 常规/测试，一排点选；测试两项只对 beta/admin 出现 -->
       <div class="vsel" id="vsel"></div>
+      <!-- 高配模式快捷入口：只负责打开游戏目录下的 resourcepacks / shaderpacks，
+           不做上传下载、不接管内容（玩家自己往里面丢文件，下次启动前由上面的清场规则管 mods/） -->
+      <div class="quickres" id="quickRes">
+        <button type="button" class="qr" id="qrPacks">材质包</button>
+        <span class="qrsep">/</span>
+        <button type="button" class="qr" id="qrShaders">光影</button>
+      </div>
     </div>
 
     <div class="steps" id="steps"></div>

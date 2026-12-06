@@ -84,3 +84,29 @@ if ($('testStripX')){
     _testStripClosed = true;        // 收起后本次会话不再出现
   };
 }
+
+// ── 材质包/光影快捷入口：只打开文件夹，不代管内容 ──
+// 玩家把 .zip 丢进 resourcepacks/ 或 shaderpacks/ 就行；这里不校验格式、不移动文件，
+// 免得启动器变成一个半吊子资源管理器（真正该管的只有 mods/ 的清单一致性）。
+(function(){
+  const map = {qrPacks:'resourcepacks', qrShaders:'shaderpacks'};
+  Object.keys(map).forEach(function(id){
+    const el = $(id);
+    if (!el) return;
+    el.onclick = async function(){
+      el.disabled = true;
+      try{
+        const r = await api.open_game_folder(map[id]);
+        if (r && r.ok){
+          toast('已打开「' + (r.label || '') + '」文件夹，放进去的文件下次启动游戏生效');
+        } else {
+          toast((r && r.error) || '打不开这个文件夹');
+        }
+      } catch(e){
+        toast('打不开这个文件夹：' + ((e && e.message) || ''));
+      } finally {
+        setTimeout(function(){ el.disabled = false; }, 600);
+      }
+    };
+  });
+})();

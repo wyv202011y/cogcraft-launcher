@@ -134,6 +134,9 @@ function mockApi(){
     dismiss_donate: async () => { HWD.donate_prompt = false; return clone(HWD); },
     copy_text: async () => ({ok:true}),
     open_url: async () => ({ok:true}),
+    // 预览/截图里没有真文件管理器，回一个成功态让 toast 分支能画出来
+    open_game_folder: async (n) => ({ok:true, label: n === 'shaderpacks' ? '光影' : '材质包',
+                                    path: 'C:\\cogcraft\\client\\' + n}),
     ...BIND_SHIMS,
     start: async () => ({ok:true}),
     launch: async () => ({ok:true}),

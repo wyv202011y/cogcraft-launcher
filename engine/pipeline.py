@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from urllib.parse import urlsplit
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -284,9 +285,19 @@ class Pipeline:
         self._check_cancel()
 
         self._emit(Step.LOADER, 0.15, "改写下载源…")
-        if not os.path.exists(patched):
-            from patch_installer import patch_installer
-            patch_installer(raw, patched)
+        # 两套改写：自托管镜像（首选）+ bmclapi/阿里云（兜底）。两份都生成，
+        # 重试时换一份试 —— 单源抽风时这是唯一能自救的办法。
+        variants = []
+        site_ready = self._site_mirror_ready()
+        for primary, suffix in ((("site", "site"), ("bmcl", "bmcl")) if site_ready
+                                else (("bmcl", "bmcl"),)):
+            dst = os.path.join(cache, f"{self.loader_id}-installer-{suffix}.jar")
+            if not os.path.exists(dst):
+                from patch_installer import patch_installer
+                st = patch_installer(raw, dst, primary)
+                self.log(f"[loader] 改写({primary}): " + "，".join(st["files_patched"]))
+            variants.append((primary, dst))
+        site_jar = variants[0][1]
 
         # 安装器要求目标目录里有 launcher_profiles.json
         lp = os.path.join(self.game_dir, "launcher_profiles.json")
@@ -294,11 +305,69 @@ class Pipeline:
             with open(lp, "w", encoding="utf-8") as f:
                 json.dump({"profiles": {}, "settings": {}, "version": 3}, f)
 
-        self._emit(Step.LOADER, 0.22, "正在安装（约 1~3 分钟）…")
+        # 模组加载器安装失败的头号原因是「安装器自己下库时网络抽风」，而且它
+        # 失败一次就退出（installertools 不重试）。已下好的库会留在原地，重跑
+        # 只补缺的那几个 —— 所以重试是有效的，不是瞎试。
+        if site_ready:
+            plan = [("site", site_jar), ("site", site_jar), ("bmcl", dict(variants)["bmcl"])]
+        else:
+            plan = [("bmcl", site_jar), ("bmcl", site_jar)]
+        last_code = None
+        last_lines: list[str] = []
+        for i, (primary, jar) in enumerate(plan, 1):
+            if i > 1:
+                wait = 2 + i * 2
+                self._emit(Step.LOADER, 0.2,
+                           f"第 {i - 1} 次没装完，{wait} 秒后重试（第 {i} 次）…")
+                self.log(f"[loader] 第 {i} 次尝试，源={primary}，等 {wait}s")
+                for _ in range(wait * 10):
+                    self._check_cancel()
+                    time.sleep(0.1)
+            code, lines = self._run_installer(jar)
+            if code == 0 and self._loader_installed():
+                self._emit(Step.LOADER, 1.0, "安装完成")
+                return
+            last_code, last_lines = code, lines
+            self.log(f"[loader] 第 {i} 次失败 code={code} 源={primary}")
+            self.log("[loader] 失败输出尾部:\n" + "\n".join(lines[-40:]))
+
+        self.log("[loader] 全部尝试失败:\n" + "\n".join(last_lines[-40:]))
+        detail = "\n".join(last_lines[-15:])
+        msg = "模组加载器安装失败（退出码 %s）\n%s" % (last_code, detail)
+        if any("failed to download" in x.lower() for x in last_lines[-40:]):
+            msg += (f"\n\n这是安装器下载它自己的运行库时断的，已经自动重试了 {len(plan)} 次。\n"
+                    "检查一下：本地网络是否稳定（挂加速器/代理的话先关掉再点重试）、"
+                    "安全软件是否在拦下载。再点一次重试通常会接着上次的进度继续。")
+        else:
+            msg += f"\n\n已自动尝试 {len(plan)} 次。再点一次重试可以只补没下完的部分。"
+        raise PipelineError(msg)
+
+    def _site_mirror_ready(self) -> bool:
+        """自托管镜像上有没有当前加载器版本的构件（一个请求就能问清）。
+
+        镜像按版本目录存放；服务端换了加载器版本而我们没同步镜像时，站点会 404。
+        先探一下，免得白跑一整轮才知道 —— 否则玩家要白等两分钟。
+        """
+        from patch_installer import SELF_HOST
+        v = self.loader_version
+        url = f"{SELF_HOST}net/neoforged/neoforge/{v}/neoforge-{v}-universal.jar"
+        req = urllib.request.Request(url, headers={
+            "Range": "bytes=0-0", "User-Agent": "cogcraft-launcher"})
+        try:
+            with urllib.request.urlopen(req, timeout=6) as r:
+                ok = r.status in (200, 206)
+        except Exception as e:
+            self.log(f"[loader] 自托管镜像不可用（{e!r}），改用 bmclapi")
+            return False
+        if not ok:
+            self.log("[loader] 自托管镜像缺当前版本构件，改用 bmclapi")
+        return ok
+
+    def _run_installer(self, jar: str) -> tuple[int, list[str]]:
+        """跑一次安装器，返回 (退出码, 输出行)。"""
         cmd = [self.java_exe, "-Xmx2G",
                "-Djava.net.preferIPv4Stack=true",
-               "-jar", patched, "--installClient", self.game_dir]
-
+               "-jar", jar, "--installClient", self.game_dir]
         si = None
         if sys.platform == "win32":
             si = subprocess.STARTUPINFO()
@@ -314,14 +383,9 @@ class Pipeline:
             lines.append(line.rstrip())
             self._check_cancel()
             # 安装器不打印百分比，只能按输出行数给一个渐进的假进度
-            self._emit(Step.LOADER, min(0.95, 0.22 + len(lines) * 0.004),
+            self._emit(Step.LOADER, min(0.9, 0.22 + len(lines) * 0.004),
                        line.strip()[:80] or "安装中…")
-        code = proc.wait()
-        if code != 0 or not self._loader_installed():
-            self.log("[loader] 失败输出:\n" + "\n".join(lines[-40:]))
-            raise PipelineError(
-                "模组加载器安装失败（退出码 %s）\n%s" % (code, "\n".join(lines[-15:])))
-        self._emit(Step.LOADER, 1.0, "安装完成")
+        return proc.wait(), lines
 
     # ────────── 3. 依赖库 ──────────
 

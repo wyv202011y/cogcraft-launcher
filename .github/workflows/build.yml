@@ -65,3 +65,52 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
+
+  # ── 发布到站点 + 刷新自更新元数据 ──
+  # 这一段是「GitHub 出了新版，客户端自己就能看到」的最后一环。
+  # 以前靠人手跑 tools/publish_launcher_meta.py，忘一次那一版就等于没发
+  # （客户端本地版本 ≥ 线上版本 → 显示「已是最新」，还不报错）。
+  # 只对稳定版 tag 生效：v1.2.6-20261207 这种。demo 包不进自更新 —— 它们是给管理员试的。
+  deploy:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0            # 要拿上一个 tag 来生成更新说明
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 判断是不是稳定版 tag
+        id: gate
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]{8}$ ]]; then
+            echo "stable=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::${GITHUB_REF_NAME} 不是稳定版 tag，跳过发布（demo 包不推自更新）"
+          fi
+      - name: 写部署私钥
+        if: steps.gate.outputs.stable == '1'
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.HK2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+      - name: 上传包 + 写 latest.json
+        if: steps.gate.outputs.stable == '1'
+        env:
+          HK2_HOST: ${{ secrets.HK2_HOST }}
+          HK2_USER: ${{ secrets.HK2_USER }}
+          HK2_KEY: /home/runner/.ssh/deploy_key
+        run: |
+          # 更新说明直接用上一个 tag 以来的提交标题 —— 提交信息本来就是写给玩家看的
+          PREV=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          if [ -n "$PREV" ]; then
+            NOTES=$(git log --pretty=format:%s "$PREV"..HEAD | grep -v '^$' | head -8 | paste -sd'|' -)
+          else
+            NOTES=$(git log --pretty=format:%s -8 HEAD | paste -sd'|' -)
+          fi
+          echo "更新说明：$NOTES"
+          python3 ci/deploy_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" --notes "$NOTES"

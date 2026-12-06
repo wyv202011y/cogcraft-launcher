@@ -107,6 +107,22 @@ def _host_of(url: str) -> str:
         return ""
 
 
+# 镜像测速下限：代理冷探测严重低估（实测 90KB/s vs 实际 3~7MB/s）
+_MIRROR_FLOOR = 1.5 * 1024 * 1024
+
+
+def _mod_mirror(f: dict) -> str:
+    """清单里的 modrinth 文件 → 我们自己 Release 上的镜像地址（其他源返回空）。
+
+    只对 source=modrinth 且带 sha1 的文件给镜像：资产名就是 sha1，换模组版本
+    只补新文件；清单里没有对应资产时这个候选会 404，按候选顺序自动落到原站。
+    """
+    if (f.get("source") or "") != "modrinth" or not f.get("sha1"):
+        return ""
+    from patch_installer import mod_mirror_url
+    return mod_mirror_url(str(f["sha1"]).lower())
+
+
 def probe_host(url: str, budget: int = _PROBE_BYTES,
                max_sec: float = _PROBE_MAX_SEC) -> float:
     """采样测出这个源的吞吐（字节/秒）。0.0 表示连不上或太慢。
@@ -713,6 +729,12 @@ class Pipeline:
             h = _host_of(f["mirror"])
             if h and h not in samples:      # 只有纯 mirror 源才用它当样本
                 samples[h] = (int(f.get("size") or 0), f["mirror"])
+        # 模组镜像（Release 资产 + 代理）：只有清单里出现 modrinth 文件才测它，
+        # 免得一个没有模组的包白花一次探测。
+        for f in plan["download"]:
+            if _mod_mirror(f) and _host_of(_mod_mirror(f)) not in samples:
+                samples[_host_of(_mod_mirror(f))] = (int(f.get("size") or 0), _mod_mirror(f))
+                break
 
         speeds: dict[str, float] = {}
         # 一条消息同时讲清「要下多少」和「选了哪个源」，避免进度条 3%→2%→3% 来回跳
@@ -724,6 +746,16 @@ class Pipeline:
                 for h, sp in ex.map(
                         lambda it: (it[0], probe_host(it[1][1])), samples.items()):
                     speeds[h] = sp
+            # 代理是「按需回源」的：测速这一下正好撞上它回源拉文件，测出来
+            # 只有几十 KB/s（真实下载热起来是 3~7 MB/s）。所以给自己镜像设个
+            # 下限，别因为一次冷探测就整场把它排到最后 —— 玩家装完第一个包之后
+            # 剩下的模组全是热的。真连不上（0）仍然照实排最后。
+            from patch_installer import GH_PROXY
+            ph = _host_of(GH_PROXY)
+            if 0 < speeds.get(ph, 0) < _MIRROR_FLOOR:
+                self.log(f"[speed] {ph} 冷探测 {speeds[ph] / 1024:.0f}KB/s，"
+                         f"按 {_MIRROR_FLOOR / 1048576:.1f}MB/s 参与排序")
+                speeds[ph] = _MIRROR_FLOOR
             ordered = sorted(speeds.items(), key=lambda kv: -kv[1])
             self.log("[speed] " + " · ".join(
                 f"{h} {v / 1024:.0f}KB/s" if v >= 1024 else
@@ -766,6 +798,9 @@ class Pipeline:
             urls = [f["url"]]
             if f.get("mirror"):
                 urls.append(f["mirror"])
+            mv = _mod_mirror(f)      # modrinth 走我们的 Release 镜像，和原站一起比快慢
+            if mv:
+                urls.append(mv)
             if speeds:
                 urls.sort(key=lambda u: -speeds.get(_host_of(u), -1.0))
             last_err = None

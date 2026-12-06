@@ -54,6 +54,16 @@ def mirror_url(sha1: str, path: str) -> str:
             f"{MIRROR_TAG}/{sha1}{os.path.splitext(path)[1]}")
 
 
+# 模组镜像: 另一个 Release, 资产名 = <sha1>.jar（内容寻址，模组换版本只补新文件）
+MOD_TAG = "mods"
+
+
+def mod_mirror_url(sha1: str) -> str:
+    """模组 sha1 → 代理拼接后的 GitHub Release 资产地址"""
+    return (GH_PROXY + f"https://github.com/{MIRROR_REPO}/releases/download/"
+            f"{MOD_TAG}/{sha1}.jar")
+
+
 def _collect_sha1(node, out: dict) -> None:
     """递归收集 path → sha1 (构件清单里每个 artifact 都带 path 和 sha1)"""
     if isinstance(node, dict):

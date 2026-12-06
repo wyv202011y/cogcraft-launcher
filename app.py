@@ -1562,8 +1562,13 @@ class Api:
                                 "text": "账号登录已失效，请重新登录后再启动"})
             return
 
+        # ⚠️ 必须用 game_dir()（模式感知），不能用 settings["game_dir"]。
+        # 测试模式的资源装在 client-test/，这里写错就会去 client/versions/
+        # 找加载器 → [Errno 2] No such file or directory: .../client/versions/
+        # neoforge-xxx/neoforge-xxx.json。这正是「只有测试高配/低配才崩」的根因
+        # （2026-12-06 实测）。
         cmd, _merged = build_command(
-            self.settings["game_dir"], loader_id, java,
+            self.game_dir(), loader_id, java,
             {"player_name": cred["player_name"],
              # 版本号以前写死在 launch.py 里是 1.0.0，服务端日志/mcsm 面板
              # 全靠它认客户端版本，写死等于永久骗自己。

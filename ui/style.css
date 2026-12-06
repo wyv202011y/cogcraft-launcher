@@ -306,6 +306,23 @@ input[type=text]:focus{ border-color:var(--focus-line); }
   transition:opacity .15s; }
 .qqhint.on{ opacity:1; }
 
+/* 加群和绑定合成一页：群信息压成一行，两层卡片只留外层 */
+.qqtop .qqmeta{ min-width:0; }
+.qqtop .qqacts{ margin-left:auto; display:flex; gap:8px; flex:none; }
+.btn.qqmini{ margin-top:0; width:auto; height:32px; padding:0 13px; font-size:12px;
+  font-weight:560; letter-spacing:0; border-radius:9px; }
+.qsep{ height:1px; background:var(--line); margin:16px 0 0; }
+.bindhint{ margin-top:12px; font-size:11.5px; color:var(--t-dim); line-height:1.7;
+  text-align:center; }
+.qqbox .bindarea{ margin-top:12px; }
+.qqbox .bindbig{ background:none; border:0; padding:0; }
+.qqbox .bindbig-code{ font-size:34px; margin-top:12px; }
+/* 复制/换一个在合并页里改成小按钮：默认 .bindops .btn 是 flex:1 + 30px 上边距，
+   在卡片里会撑成一整条横带 */
+.qqbox .bindops{ margin-top:10px; justify-content:center; }
+.qqbox .bindops .btn{ flex:0 0 auto; width:auto; margin-top:0; height:34px; padding:0 18px;
+  font-size:12.5px; }
+
 /* ── 首次引导 ── */
 .wizard{ position:absolute; inset:0; z-index:20; background:var(--wizard);
   display:none; flex-direction:column; }

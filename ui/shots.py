@@ -114,7 +114,7 @@ STATES = {
       " var h = document.querySelector('.hero'); if (h) h.style.display = 'none';"
       " renderAcctPanel(); });", "?mock=1"),
 
-    # ── 首次引导（7 步：欢迎/登录/硬件/选版本/绑定/加群/就绪）──
+    # ── 首次引导（6 步：欢迎/登录/硬件/选版本/加群并绑定/就绪）──
     # ⚠️ 步骤号必须跟 08-wizard.js 的 WNAME 一致：以前这里钉的是旧顺序（1=硬件），
     # 加了登录和绑定两步之后没跟着改，截出来是错的步骤却顶着旧文件名。
     # 硬件/选版本要真数据，所以先把 mock 的 state 灌进 S，再跳步。
@@ -129,21 +129,19 @@ STATES = {
     "11-引导-选版本":  ("MOCK_API.state().then(function(st){ S=st; window.__wiz(3); });",
                       "?mock=1&onboard=1"),
     # 绑定步要求已登录，否则只显示「这一步需要先登录账号」
-    # 加群(4) 在绑定(5) 之前：绑定要在群里发码
-    "22-引导-加群":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(4); });",
-                      "?mock=1&onboard=1"),
-    "23-引导-绑定QQ": (
+    # 加群 + 绑定已经合成一页（第 4 步），要登录态才能拿到绑定码
+    "22-引导-加群绑定": (
                       "MOCK_API.state().then(function(st){"
                       " S=st;"
                       " S.auth=Object.assign({}, S.auth, {logged_in:true, player_name:'Wangyingbo'});"
-                      " window.__wiz(5); });", "?mock=1&onboard=1"),
+                      " window.__wiz(4); });", "?mock=1&onboard=1"),
     # 已登录分支：这页原来写着「点下面的『退出登录』」但按钮根本不存在
     "25-引导-已登录": (
                       "MOCK_API.state().then(function(st){"
                       " S=st;"
                       " S.auth=Object.assign({}, S.auth, {logged_in:true, player_name:'Wangyingbo'});"
                       " window.__wiz(1); });", "?mock=1&onboard=1"),
-    "24-引导-确认":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(6); });",
+    "24-引导-确认":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(5); });",
                       "?mock=1&onboard=1"),
 
     # ── 下载详情 ──

@@ -26,14 +26,14 @@ function setBar(mode){
   }
   if (mode === 'done') {
     $('barFill').style.width = '100%';
-    $('barFill').style.background = 'linear-gradient(90deg,#3f7d55,#5fb87c)';
+    $('barFill').style.background = 'linear-gradient(90deg,var(--ok-deep),var(--ok))';
   }
   if (mode === 'error') {
     $('barFill').style.width = '100%';
-    $('barFill').style.background = '#e06c6c';
+    $('barFill').style.background = 'var(--err)';
   }
   if (mode === 'fill') {
-    $('barFill').style.background = 'linear-gradient(90deg,#4f7cff,#6fa0ff)';
+    $('barFill').style.background = 'linear-gradient(90deg,var(--accent),var(--accent2))';
   }
 }
 
@@ -125,7 +125,7 @@ function render(st){
     const d = document.createElement('div');
     d.className = 'row';
     d.innerHTML = '<div><div class="nm">' + x.name +
-      (auto ? ' <span style="font-size:10px;color:#5fb87c">· 推荐</span>' : '') +
+      (auto ? ' <span style="font-size:10px;color:var(--ok)">· 推荐</span>' : '') +
       '</div><div class="ds">' + x.mods_count + ' 个模组 · 至少 ' + x.min_ram_mb + ' MB 内存</div></div>' +
       '<div class="right"><div class="seg"><button class="' + (on ? 'on' : '') + '">' +
       (on ? '使用中' : '切换') + '</button></div></div>';

@@ -141,6 +141,8 @@ function mockApi(){
     reset_settings: async () => clone(HWD),
     finish_onboard: async () => { HWD.settings.onboarded = true; return clone(HWD); },
     benchmark: async () => clone(HWD.bench || {ok:false}),
-    poll: async () => ({seq:0, kind:null, data:{}})
+    poll: async () => ({seq:0, kind:null, data:{}}),
+    // 浏览器预览：?mock=1&theme=light 看浅色，不带就按深色（和真机默认一致）
+    get_theme: async () => ({theme: /[?&]theme=light/.test(location.search) ? 'light' : 'dark'})
   };
 }

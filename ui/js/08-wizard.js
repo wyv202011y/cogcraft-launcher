@@ -65,7 +65,7 @@ function renderWizard(){
       '<div class="wsub">这是像素工坊的专属客户端，只需要点几次，' +
         '剩下的下载和配置它自己会做完。<br>' +
         '不需要你装 Java、不需要你去找整合包、也不需要挑版本。</div>' +
-      '<div class="wsub" style="margin-top:16px;color:#4a5260;font-size:11.5px">' +
+      '<div class="wsub" style="margin-top:16px;color:var(--t-dim);font-size:11.5px">' +
         '整个过程约 10~15 分钟，取决于你的网速。中途关掉也没关系，' +
         '下次打开会接着下。</div>';
   }
@@ -84,7 +84,7 @@ function renderWizard(){
           '</div>' +
         '</div>' +
         '<div class="wsub" style="margin-top:18px">进游戏后用的就是这个 ID。' +
-          '<br><span style="color:#4a5260">要换人点下面的「退出登录」，换账号要重新输密码。</span></div>';
+          '<br><span style="color:var(--t-dim)">要换人点下面的「退出登录」，换账号要重新输密码。</span></div>';
       $('wNext').textContent = '继续';
     } else {
       const isReg = authMode === 'register';
@@ -92,9 +92,9 @@ function renderWizard(){
         '<div class="wsec">' + (isReg ? '创建你的账号' : '先登录你的账号') + '</div>' +
         (isReg
           ? '<div class="wsub" style="margin-top:2px">这个游戏 ID 会一直跟着你，进服后大家看到的就是它。' +
-            '<br><span style="color:#4a5260">以前玩过的老玩家，用原来的游戏名注册，存档和背包都还在。</span></div>'
+            '<br><span style="color:var(--t-dim)">以前玩过的老玩家，用原来的游戏名注册，存档和背包都还在。</span></div>'
           : '<div class="wsub" style="margin-top:2px">用你在服务器上的游戏 ID 和密码登录。' +
-            '<br><span style="color:#4a5260">第一次来？点下面的「注册一个」。</span></div>') +
+            '<br><span style="color:var(--t-dim)">第一次来？点下面的「注册一个」。</span></div>') +
         '<div class="wform">' +
           '<input id="wAuthName" maxlength="16" spellcheck="false" autocomplete="off" placeholder="游戏 ID">' +
           '<input id="wAuthPwd" type="password" maxlength="64" placeholder="密码">' +
@@ -110,7 +110,7 @@ function renderWizard(){
     body.innerHTML =
       '<div class="wsec">绑定你的 QQ</div>' +
       '<div class="wsub">绑定之后，服务器通知、活动、处理问题都能直接找到你。<br>' +
-        '<span style="color:#4a5260">这一步必须完成 —— 绑好才能进服务器。</span></div>' +
+        '<span style="color:var(--t-dim)">这一步必须完成 —— 绑好才能进服务器。</span></div>' +
       '<div class="bindarea" id="bindArea"><div class="bindwait">正在获取验证码…</div></div>';
     fillBindArea();
   }
@@ -145,7 +145,7 @@ function renderWizard(){
       benchBlock(st.bench) +
       '<div class="wsub" style="margin-top:18px">根据这些信息，我们建议你用 <b>' +
         ((variants.find(v => v.id === st.variant_auto) || {}).name || '高配版') +
-        '</b>。<br><span style="color:#4a5260">' + reason + '</span></div>';
+        '</b>。<br><span style="color:var(--t-dim)">' + reason + '</span></div>';
   }
 
   if (wStep === 5){
@@ -159,7 +159,7 @@ function renderWizard(){
           '<div class="vm">' + v.mods_count + ' 个模组 · 至少 ' + v.min_ram_mb + ' MB 内存</div>' +
           '</div>';
       }).join('') + '</div>' +
-      '<div class="wsub" style="margin-top:20px;font-size:11.5px;color:#4a5260">' +
+      '<div class="wsub" style="margin-top:20px;font-size:11.5px;color:var(--t-dim)">' +
         '两个版本用的是同一个客户端，随时可以在设置里切换，存档通用。</div>';
     [].forEach.call(body.querySelectorAll('.vcard'), c => {
       c.onclick = async () => {
@@ -186,7 +186,7 @@ function renderWizard(){
       '</div>' +
       '<div class="wsub" style="margin-top:16px">' +
         '装好之后如果崩了、卡了、进不去服，在群里说一声比一个人瞎试快得多。<br>' +
-        '<span style="color:#4a5260">下一步要绑 QQ，验证码得在群里发出来 —— 所以先进群。</span></div>';
+        '<span style="color:var(--t-dim)">下一步要绑 QQ，验证码得在群里发出来 —— 所以先进群。</span></div>';
     bindQQStep();
   }
 
@@ -207,15 +207,15 @@ function renderWizard(){
         '<div class="rw"><span class="k">需要下载</span><span class="v">' +
           (pend.files || 0) + ' 个文件 <em>' + fmtBytes(pend.bytes || 0) + '</em></span></div>' +
         '<div class="rw"><span class="k">安装到</span><span class="v mono" ' +
-          'style="font-size:11px;color:#79828f">' +
+          'style="font-size:11px;color:var(--t-soft)">' +
           (((st.settings || {}).game_dir) || '—') +
           (st.data_in_app
-            ? '<br><em style="font-size:10.5px;color:#4a5260">都在 cogcraft.app 内部，' +
+            ? '<br><em style="font-size:10.5px;color:var(--t-dim)">都在 cogcraft.app 内部，' +
               '删掉 app 会一起清空</em>'
             : '') +
           '</span></div>' +
       '</div>' +
-      '<div class="wsub" style="margin-top:18px;font-size:11.5px;color:#4a5260">' +
+      '<div class="wsub" style="margin-top:18px;font-size:11.5px;color:var(--t-dim)">' +
         '点「开始安装」后就可以去干别的了，装完会自动进游戏。</div>';
   }
 }

@@ -6,6 +6,18 @@
 <title>cogcraft</title>
 <!-- 样式与脚本已拆分，见 ui/style.css 与 ui/js/*.js -->
 <link rel="stylesheet" href="style.css">
+<script>
+/* 深浅色：唯一权威是 app.py 的 get_theme()（Windows 注册表 / macOS 外观 / gsettings）。
+   这里只解决「首帧别闪」—— WebView 对 prefers-color-scheme 的支持各家不一
+   （webkit2gtk 要额外信号），所以先按浏览器偏好顶一下，13-theme.js 拿到系统值会覆盖。
+   ?theme=light|dark 可强制，截图和排查用。 */
+(function(){
+  var m = /[?&]theme=(light|dark)/.exec(location.search);
+  var t = m ? m[1]
+        : (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
 </head>
 <body>
 <div id="app">
@@ -130,7 +142,7 @@
           <div class="hint" id="javaHint" style="margin-top:0">—</div>
         </div>
         <div class="card">
-          <div class="lab">JVM 参数<span style="margin-left:auto;font-size:10.5px;color:#3f4855">自动生成</span></div>
+          <div class="lab">JVM 参数<span style="margin-left:auto;font-size:10.5px;color:var(--t-ghost)">自动生成</span></div>
           <div class="args mono" id="jvmArgs" style="margin-top:8px">—</div>
         </div>
       </div>
@@ -171,5 +183,6 @@
 <script src="js/10-account.js"></script>
 <script src="js/11-links.js"></script>
 <script src="js/12-donate.js"></script>
+<script src="js/13-theme.js"></script>
 </body>
 </html>

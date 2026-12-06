@@ -289,6 +289,39 @@ def save_settings(st: dict) -> None:
 
 # ────────────────────────── 桥 ──────────────────────────
 
+def os_theme() -> str:
+    """当前系统是深色还是浅色（"dark" / "light"）。
+
+    界面不自己猜：Windows 读注册表里「应用」那一项（不是「系统」那一项，
+    任务栏和窗口可以不一样），macOS 读全局外观，Linux 读 gsettings。
+    读不到就按深色 —— 启动器本来就是深色底，猜错也只是首帧闪一下。
+    """
+    try:
+        if sys.platform.startswith("win"):
+            import winreg  # 只在 Windows 上存在
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+                val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            return "light" if int(val) else "dark"
+        if sys.platform == "darwin":
+            out = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
+                                 capture_output=True, text=True, timeout=3)
+            # 浅色时这个键不存在，命令返回非 0、输出为空
+            return "dark" if "Dark" in (out.stdout or "") else "light"
+        out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                             capture_output=True, text=True, timeout=3)
+        val = (out.stdout or "").strip().lower()
+        if "dark" in val:
+            return "dark"
+        if "light" in val or "default" in val:
+            return "light"
+        out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+                             capture_output=True, text=True, timeout=3)
+        return "dark" if "dark" in (out.stdout or "").lower() else "light"
+    except Exception:
+        return "dark"
+
+
 class Api:
     def __init__(self):
         self.win = None
@@ -347,6 +380,10 @@ class Api:
         except Exception as e:
             # macOS 上后台线程调用 evaluate_js 会抛错（界面已改走轮询，功能不受影响）
             self._log("evaluate_js 推送失败（轮询兜底）: %s" % e)
+
+    # ── 界面主题：由系统外观决定（13-theme.js 会定时回来问，用户改完设置不用重启）──
+    def get_theme(self) -> dict:
+        return {"theme": os_theme()}
 
     # ── 前端轮询入口：返回最后一次事件（seq 递增，前端据此判断是否新事件）──
     def poll(self) -> dict:

@@ -122,13 +122,13 @@ STATES = {
 
     # ── 下载详情 ──
     "12-下载详情": ("""
-      window.__busy();
+      resetSteps(); window.__busy();
       window.__steps('disk', 1, '空间充足（剩 128.0 GB）');
       window.__steps('loader', 1, '安装完成');
       window.__steps('libraries', 1, '运行库齐全');
       window.__steps('assets', 0.62, '2410 / 3888 个 · 486 MB');""", ""),
     "13-下载详情-同步模组": ("""
-      window.__busy();
+      resetSteps(); window.__busy();
       window.__steps('disk', 1, '空间充足（剩 128.0 GB）');
       window.__steps('loader', 1, '安装完成');
       window.__steps('libraries', 1, '运行库齐全');
@@ -137,9 +137,20 @@ STATES = {
 }
 
 
-def render(name: str, spec) -> str:
+NO_ANIM = """<style>
+/* 截图不要抓住动画中间帧：CSS 过渡按真实时间走，无头环境下 virtual-time 推不动它，
+   截出来会是「按钮还在一半的过渡色」这种假异常（2026-12-06 实测）。
+   只影响截图，真机界面里的过渡照旧。 */
+*, *::before, *::after { transition: none !important; animation-duration: 0s !important;
+  animation-delay: 0s !important; }
+</style>"""
+
+
+def render(name: str, spec, theme: str = "dark") -> str:
     js, query = spec if isinstance(spec, tuple) else (spec, "")
+    query = (query + "&" if query else "?") + "theme=" + theme
     src = open(HTML, encoding="utf-8").read()
+    src = src.replace("</head>", NO_ANIM + "</head>", 1)
     if os.path.exists(STATE_JSON):
         real = open(STATE_JSON, encoding="utf-8").read()
         src = src.replace("<body>", "<body>\n<script>window.__REAL_STATE=" +
@@ -158,7 +169,7 @@ def render(name: str, spec) -> str:
     r = subprocess.run([
         CHROME, "--headless=new", "--no-sandbox", "--disable-gpu",
         "--hide-scrollbars", f"--force-device-scale-factor={SCALE}",
-        f"--window-size={W},{H}", "--virtual-time-budget=2500",
+        f"--window-size={W},{H}", "--virtual-time-budget=6000",
         f"--screenshot={raw}", "file://" + tmp_path + query,
     ], capture_output=True, text=True)
     try:
@@ -175,14 +186,20 @@ def render(name: str, spec) -> str:
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    names = sys.argv[1:] or list(STATES)
+    args = sys.argv[1:]
+    theme = "dark"
+    for a in args:
+        if a.startswith("--theme="):
+            theme = "light" if a.split("=", 1)[1] == "light" else "dark"
+    names = [a for a in args if not a.startswith("--theme=")] or list(STATES)
     for n in names:
         if n not in STATES:
             print(f"  未知状态: {n}")
             continue
-        p = render(n, STATES[n])
+        out_name = n + ("-浅色" if theme == "light" else "")
+        p = render(out_name, STATES[n], theme)
         sz = os.path.getsize(p) if os.path.exists(p) else 0
-        print(f"  {'✅' if sz > 3000 else '❌'} {n:<18} {sz/1024:6.0f} KB  {p}")
+        print(f"  {'✅' if sz > 3000 else '❌'} {out_name:<18} {sz/1024:6.0f} KB  {p}")
 
 
 def _warn_identical(paths):

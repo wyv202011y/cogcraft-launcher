@@ -308,6 +308,11 @@ if ! mv "$NEW" "$TARGET"; then
   exit 1
 fi
 
+# 3.2) 去掉下载带来的隔离属性。替换上去的 .app 是「非 App Store、无签名」的包，
+#      一旦带上 com.apple.quarantine，open 会被 Gatekeeper 拦成「无法验证开发者」，
+#      表现是新版起不来 → 被判定启动失败 → 回滚，玩家永远升不上去。
+command -v xattr >/dev/null 2>&1 && xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+
 # 3.5) macOS 的数据（设置/缓存/证书）存在 app 内部，换包时必须跟着搬。
 #      不搬的话：新 app 是全新的空目录，用户设置、Java 路径、证书全没了；
 #      更糟的是下面成功后 rm -rf 备份，数据就永久丢了。

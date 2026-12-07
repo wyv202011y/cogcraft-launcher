@@ -404,6 +404,26 @@ input[type=text]:focus{ border-color:var(--focus-line); }
   min-height:16px; opacity:0; transition:opacity .15s; }
 .wform-err.on{ opacity:1; }
 
+/* ── 封禁阻断层 ──────────────────────────────
+   整屏盖住整个窗口（含引导页脚），只留一个「我知道了」；
+   关闭后仍停在登录页 —— 服务端已经拒过一次，没必要让表单看起来还能用。 */
+.bangate{ position:fixed; inset:0; z-index:80; display:none;
+  align-items:center; justify-content:center; padding:28px;
+  background:var(--scrim); backdrop-filter:blur(3px); }
+.bangate.on{ display:flex; }
+.bangate-card{ width:100%; max-width:430px; background:var(--bg2);
+  border:1px solid var(--err-line); border-radius:16px; padding:26px 26px 20px;
+  text-align:center; box-shadow:0 24px 60px var(--shadow); }
+.bangate-ico{ width:38px; height:38px; margin:0 auto 12px; border-radius:50%;
+  display:flex; align-items:center; justify-content:center;
+  background:var(--err-ic-bg); border:1px solid var(--err-ic-line);
+  color:var(--err-fg); font-size:19px; font-weight:700; }
+.bangate-title{ font-size:17px; font-weight:650; color:var(--err-fg); }
+.bangate-msg{ margin-top:12px; font-size:13px; line-height:1.85; color:var(--fg2); }
+.bangate-meta{ margin-top:14px; padding-top:12px; border-top:1px solid var(--hair);
+  font-size:11.5px; line-height:2; color:var(--muted); text-align:left; }
+.bangate-ok{ width:100%; margin-top:18px; height:42px; }
+
 .wlink{ display:inline-block; margin:16px auto 0; font-size:12.5px; color:var(--accent2);
   cursor:pointer; border-bottom:1px dashed var(--link-line); padding-bottom:1px;
   align-self:center; }

@@ -36,6 +36,8 @@ import updater as updater_mod  # noqa: E402
 import selfupdate as selfupdate_mod
 import shutdown as shutdown_mod
 import auth as auth_mod  # noqa: E402  # noqa: E402
+import banwipe as banwipe_mod  # noqa: E402
+import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，见该文件顶部
 
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
@@ -1241,7 +1243,8 @@ class Api:
         base = self._auth_base()
         try:
             reg = auth_mod.register(base, (username or "").strip(), password or "")
-            resp = auth_mod.login(base, (username or "").strip(), password or "")
+            resp = auth_mod.login(base, (username or "").strip(), password or "",
+                                  device=self._device_info())
             auth_mod.save(appdata_dir(), base, resp)
             # 账号名以服务端返回为准（大小写可能与输入不同）
             self.settings["player_name"] = reg.get("name") or username
@@ -1251,16 +1254,48 @@ class Api:
             self.refresh_tier(force=True)     # 新账号一律 normal，问一次不吃亏
             return {"ok": True, "state": self._auth_state()}
         except auth_mod.AuthError as e:
+            if getattr(e, "banned", False):
+                return self._ban_triggered(e)
             self._log(f"[auth] 注册失败: {e.message}")
             return {"ok": False, "error": e.message}
         except Exception as e:
             self._log(f"[auth] 注册异常: {e}")
             return {"ok": False, "error": "注册时出了点意外，稍后再试。"}
 
+    def _device_info(self) -> dict:
+        """设备指纹（EID）。采集失败返回空 dict —— 登录不受影响，只是少一份台账。"""
+        try:
+            info = device_mod.info()
+            info["eidFull"] = device_mod.full_eid()
+            return info
+        except Exception as e:
+            self._log(f"[device] 设备指纹采集失败: {e}")
+            return {}
+
+    def _ban_triggered(self, e) -> dict:
+        """封禁兜底：按服务端指令清理本地资源，然后按原文案回给界面。"""
+        info = {"ok": False, "error": e.message, "banned": True}
+        body = getattr(e, "body", None) or {}
+        if body.get("reason"):
+            info["reason"] = body["reason"]
+        if body.get("until"):
+            info["until"] = body["until"]
+        try:
+            gdir = self.settings.get("game_dir") or os.path.join(appdata_dir(), "client")
+            wipe = banwipe_mod.wipe(gdir)
+            info["wiped"] = wipe
+            self._log(f"[ban] 已清理本地资源: {wipe.get('files')} 个文件 / "
+                      f"{wipe.get('bytes', 0) / 1048576:.1f} MB ({','.join(wipe.get('targets') or [])})")
+        except Exception as ex:
+            self._log(f"[ban] 清理本地资源失败: {ex}")
+        self._log(f"[ban] {e.message}")
+        return info
+
     def auth_login(self, username: str, password: str) -> dict:
         base = self._auth_base()
         try:
-            resp = auth_mod.login(base, (username or "").strip(), password or "")
+            resp = auth_mod.login(base, (username or "").strip(), password or "",
+                                  device=self._device_info())
             rec = auth_mod.save(appdata_dir(), base, resp)
             self.settings["player_name"] = rec.get("player_name") or username
             self.settings["player_name_set"] = True
@@ -1271,6 +1306,8 @@ class Api:
             self.refresh_tier(force=True)
             return {"ok": True, "state": self._auth_state()}
         except auth_mod.AuthError as e:
+            if getattr(e, "banned", False):
+                return self._ban_triggered(e)
             self._log(f"[auth] 登录失败: {e.message}")
             return {"ok": False, "error": e.message}
         except Exception as e:

@@ -124,6 +124,12 @@ function mockApi(){
     bootstrap: async () => clone(HWD),
     state: async () => clone(HWD),
     auth_login: async (u) => {
+      // 预览封禁态：账号填 banned 即可（真后端由认证服下发同一段文案和 wiped 统计）
+      if ((u || "").trim().toLowerCase() === "banned") {
+        return clone({ok:false, banned:true,
+          error:"您已被封禁，目前禁止您登录账户。并自动删除资源文件以确保安全。",
+          wiped:{files:128, bytes:734003200, targets:["mods","config"]}});
+      }
       HWD.auth = {logged_in:true, player_name:u || "Wangyingbo", uuid:"6da93bbf2c1e3f0a8b4d5c6e7f809a1b"};
       return clone({ok:true, state: HWD}); },
     auth_register: async (u) => {

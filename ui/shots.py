@@ -131,6 +131,15 @@ STATES = {
                     "?mock=1&onboard=1"),
     "09-引导-登录":   ("MOCK_API.state().then(function(st){ S=st; window.__wiz(1); });",
                       "?mock=1&onboard=1"),
+    # 封禁阻断层：文案/原因/清资源统计都由服务端下发，前端只负责排版。
+    # 放在登录步之上截，验证它真的盖住整个窗口（含底部按钮）。
+    "29-封禁阻断": (
+                      "MOCK_API.state().then(function(st){ S=st; window.__wiz(1);"
+                      " showBanGate({ok:false, banned:true,"
+                      " error:'您已被封禁，目前禁止您登录账户。并自动删除资源文件以确保安全。',"
+                      " reason:'使用作弊客户端', until:null,"
+                      " wiped:{files:128, bytes:734003200, targets:['mods','config']}}); });",
+                      "?mock=1&onboard=1"),
     "10-引导-硬件检测": ("MOCK_API.state().then(function(st){ S=st; window.__wiz(2); });",
                       "?mock=1&onboard=1"),
     "11-引导-选版本":  ("MOCK_API.state().then(function(st){ S=st; window.__wiz(3); });",

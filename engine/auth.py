@@ -51,11 +51,18 @@ def _tls():
 class AuthError(Exception):
     """带用户可读文案的认证失败。code 是认证服返回的 error 字段。"""
 
-    def __init__(self, message: str, code: str | None = None, status: int | None = None):
+    def __init__(self, message: str, code: str | None = None, status: int | None = None,
+                 body: dict | None = None):
         self.message = message
         self.code = code
         self.status = status
-        super().__init__(message)
+        # 认证服的原始错误体。封禁要读里面的 reason/until/wipe，
+        # 文案本身由服务端下发（前端不写死中文），禁止在客户端拼。
+        self.body = body if isinstance(body, dict) else {}
+
+    @property
+    def banned(self) -> bool:
+        return self.code == "COGCRAFT_BANNED" or bool(self.body.get("banned"))
 
 
 def api_base(manifest: dict | None) -> str:
@@ -197,11 +204,16 @@ def _raise_for(status: int, body) -> NoReturn:
     else:
         msg, code = str(body or ""), None
 
+    payload = body if isinstance(body, dict) else {}
     if status in (400, 409):
-        raise AuthError(msg or "请求无效。", code, status)
+        raise AuthError(msg or "请求无效。", code, status, payload)
     if status == 403:
-        raise AuthError(msg or "账号或密码不对。", code, status)
-    raise AuthError(msg or f"服务器返回 {status}。", code, status)
+        # 403 有两种：密码错 / 被封禁。封禁的文案由服务端给（含"自动删除资源"那句），
+        # 不能退化成"账号或密码不对"，否则玩家以为是自己记错密码。
+        if code == "COGCRAFT_BANNED" or payload.get("banned"):
+            raise AuthError(msg or "您已被封禁。", code, status, payload)
+        raise AuthError(msg or "账号或密码不对。", code, status, payload)
+    raise AuthError(msg or f"服务器返回 {status}。", code, status, payload)
 
 
 def get(url: str, token: str = "", timeout: float = TIMEOUT) -> dict:
@@ -237,14 +249,23 @@ def register(base: str, username: str, password: str) -> dict:
     return body if isinstance(body, dict) else {}
 
 
-def login(base: str, username: str, password: str) -> dict:
-    """登录，返回认证服的 Yggdrasil 响应（含 accessToken / selectedProfile）。"""
-    status, body = _post(f"{base}/authenticate", {
+def login(base: str, username: str, password: str, device: dict | None = None) -> dict:
+    """登录，返回认证服的 Yggdrasil 响应（含 accessToken / selectedProfile）。
+
+    device 是 engine.device.info() 的结果（eid/host/os）：认证服据此记设备台账、
+    并在封设备时拦住登录。老启动器不带这些字段也能登录（服务端字段全可选）。
+    """
+    payload = {
         "agent": {"name": "Minecraft", "version": 1},
         "username": username,
         "password": password,
         "requestUser": True,
-    })
+    }
+    if device:
+        for k in ("eid", "eidFull", "host", "os"):
+            if device.get(k):
+                payload[k] = device[k]
+    status, body = _post(f"{base}/authenticate", payload)
     if status != 200:
         _raise_for(status, body)
     if not isinstance(body, dict) or not body.get("accessToken"):

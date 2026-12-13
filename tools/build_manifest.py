@@ -254,15 +254,14 @@ def build(args) -> dict:
             src = info.get("source", "modrinth")
             e["source"] = src
             e["url"] = info["url"]
-            # 备用地址只给「真的能用」的：Modrinth → 国内镜像；
-            # CurseForge → HK2 兜底副本（正常不走）。FTB 国内直连没问题，不设备用。
+            # 备用地址只给「真的能用」的：Modrinth → 国内镜像。
+            # CurseForge **不设备用**：自家站不给外站模组当备份源（CF 在国内慢而不断，
+            # 客户端测速会把自家站排前面，等于替 CF 扛流量，带宽会被吃满）。
+            # 2026-12-14 用户明确「坚决不行」。
             if src == "modrinth":
                 m = mcimirror_of(info["url"])
                 if m:
                     e["mirror"] = m
-            elif src == "curseforge" and args.mirror_url:
-                e["mirror"] = (f"{args.mirror_url.rstrip('/')}/{variant_id}/"
-                               f"{url_path(store_path(rel))}")
         else:
             self_bytes[0] += size
             e["source"] = "self"

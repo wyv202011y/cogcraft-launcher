@@ -107,6 +107,23 @@ def _host_of(url: str) -> str:
         return ""
 
 
+def _usable_mirror(f: dict) -> str:
+    """这条文件的 mirror 能不能用。
+
+    自家站**不给外站模组当备份源**：CF / Modrinth 的 CDN 是上游的，我们只发清单。
+    自家带宽给几百人拉整合包会被吃满（用户 2026-12-14 明确「坚决不行」），
+    而且清单里带自家 mirror 时客户端测速会把自家站排到前面，等于替上游扛流量。
+    只有「主 url 本来就在自家站」（source=self 的自托管文件）时 mirror 才可能是自家。
+    （老版本客户端/缓存清单里可能还带着这种 mirror，这里一并忽略。）
+    """
+    mi = (f.get("mirror") or "").strip()
+    if not mi:
+        return ""
+    if "cogcraft.top" in _host_of(mi) and "cogcraft.top" not in _host_of(f.get("url") or ""):
+        return ""
+    return mi
+
+
 def probe_host(url: str, budget: int = _PROBE_BYTES,
                max_sec: float = _PROBE_MAX_SEC) -> float:
     """采样测出这个源的吞吐（字节/秒）。0.0 表示连不上或太慢。
@@ -708,11 +725,12 @@ class Pipeline:
             if h and (h not in samples or size > samples[h][0]):
                 samples[h] = (size, f["url"])
         for f in plan["download"]:
-            if not f.get("mirror"):
+            mi = _usable_mirror(f)
+            if not mi:
                 continue
-            h = _host_of(f["mirror"])
+            h = _host_of(mi)
             if h and h not in samples:      # 只有纯 mirror 源才用它当样本
-                samples[h] = (int(f.get("size") or 0), f["mirror"])
+                samples[h] = (int(f.get("size") or 0), mi)
 
         speeds: dict[str, float] = {}
         # 一条消息同时讲清「要下多少」和「选了哪个源」，避免进度条 3%→2%→3% 来回跳
@@ -764,8 +782,9 @@ class Pipeline:
             # 以前是「主源失败才试 mirror」，但只要主源是慢而不断的那种，
             # 就永远轮不到 mirror —— 这正是「同步模组」卡一小时的原因。
             urls = [f["url"]]
-            if f.get("mirror"):
-                urls.append(f["mirror"])
+            mi = _usable_mirror(f)
+            if mi:
+                urls.append(mi)
             if speeds:
                 urls.sort(key=lambda u: -speeds.get(_host_of(u), -1.0))
             last_err = None

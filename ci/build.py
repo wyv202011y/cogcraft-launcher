@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import platform as pf
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -58,6 +59,49 @@ def inject_mac_version(app_dir: str, ver: str) -> None:
     got = subprocess.run(["plutil", "-extract", "CFBundleShortVersionString", "raw", plist],
                          capture_output=True, text=True).stdout.strip()
     assert got == ver, f"Info.plist 版本号没写进去：{got!r} != {ver!r}"
+
+
+def build_dmg(ver: str, sysname: str, arch: str) -> str:
+    """把 dist/cogcraft.app 装进 dmg（首次安装用；自更新仍然走 zip）。
+
+    布局：卷里 cogcraft.app + 指向 /Applications 的快捷方式 —— 拖进去就装好。
+    不签名不公证：Gatekeeper 拦的是 .app 本身，dmg 外壳不解决（首次仍要右键「打开」）。
+    名字跟 zip 对齐：cogcraft-mac-arm64.dmg。
+    """
+    stage = os.path.join(ROOT, "dist", "dmg-stage")
+    if os.path.exists(stage):
+        shutil.rmtree(stage)
+    os.makedirs(stage)
+    # 跟打 zip 同一个理由：ditto 才保得住 .app 里的符号链接 / 扩展属性
+    run(["ditto", os.path.join("dist", "cogcraft.app"), os.path.join(stage, "cogcraft.app")])
+    os.symlink("/Applications", os.path.join(stage, "Applications"))
+
+    dmg_name = f"cogcraft-{sysname}-{arch}.dmg"
+    dmg_path = os.path.join(ROOT, "dist", dmg_name)
+    if os.path.exists(dmg_path):
+        os.remove(dmg_path)
+    run(["hdiutil", "create", "-volname", "CogCraft", "-srcfolder", stage,
+         "-ov", "-format", "UDZO", dmg_path])
+    size = os.path.getsize(dmg_path)
+    print(f"\ndmg: {dmg_path}  {size / 1048576:.1f} MB", flush=True)
+    assert size > 20 * 1048576, "dmg 太小，说明 .app 没进去"
+
+    # 真挂上去看一眼：app 在、Applications 是指向 /Applications 的符号链接
+    run(["hdiutil", "verify", dmg_path])
+    mnt = os.path.join(ROOT, "dist", ".dmg-mnt")
+    os.makedirs(mnt, exist_ok=True)
+    run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", mnt, dmg_path])
+    try:
+        assert os.path.isdir(os.path.join(mnt, "cogcraft.app")), "dmg 里没有 cogcraft.app"
+        link = os.path.join(mnt, "Applications")
+        assert os.path.islink(link) and os.readlink(link) == "/Applications", \
+            "dmg 里的 Applications 快捷方式不对"
+        print("+ dmg 内容检查通过：cogcraft.app + Applications -> /Applications", flush=True)
+    finally:
+        subprocess.run(["hdiutil", "detach", mnt, "-quiet"], cwd=ROOT, check=False)
+        shutil.rmtree(mnt, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)
+    return dmg_path
     info = subprocess.run(["codesign", "-dv", "--verbose=2", app_dir],
                           capture_output=True, text=True)
     detail = (info.stderr or info.stdout).strip().splitlines()
@@ -156,6 +200,10 @@ def main() -> None:
     size = os.path.getsize(out_path)
     print(f"\n产物: {out_path}  {size / 1048576:.1f} MB", flush=True)
     assert size > 20 * 1048576, "产物太小，说明 JRE 或引擎没打进去"
+
+    # macOS 额外出一份 dmg（首次安装的「拖进 Applications」体验；自更新只用 zip）
+    if sys.platform == "darwin":
+        build_dmg(ver, sysname, arch)
 
 
 if __name__ == "__main__":

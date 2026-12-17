@@ -44,7 +44,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: cogcraft-macos-arm64
-          path: dist/cogcraft-*.zip
+          path: |
+            dist/cogcraft-*.zip
+            dist/cogcraft-*.dmg
           retention-days: 30
 
   release:
@@ -60,11 +62,11 @@ jobs:
           path: dist
           merge-multiple: true
       - name: 生成校验和
-        run: cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: cd dist && sha256sum *.zip *.dmg > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: 建 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.dmg dist/SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
 
   # ── 发布到站点 + 刷新自更新元数据 ──
   # 这一段是「GitHub 出了新版，客户端自己就能看到」的最后一环。

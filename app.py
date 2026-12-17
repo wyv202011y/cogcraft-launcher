@@ -37,12 +37,13 @@ import selfupdate as selfupdate_mod
 import shutdown as shutdown_mod
 import auth as auth_mod  # noqa: E402  # noqa: E402
 import banwipe as banwipe_mod  # noqa: E402
+import crash as crash_mod  # noqa: E402
 import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，见该文件顶部
 
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.10"
+VERSION = "1.2.11"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -365,6 +366,9 @@ class Api:
         # 启动器自更新检查结果（None = 还没查过）
         self.update: dict | None = None
         self.update_checking = False
+        # 崩溃日志导出：最近一次崩溃组装好的「可另存」日志（见 _build_crash_export）
+        self._last_crash: dict | None = None
+        self._launch_started_at: float | None = None
         # 定时轮询线程的刹车（窗口关掉时 set 一下让它尽快退出）
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
@@ -1153,6 +1157,101 @@ class Api:
             return {"ok": False, "error": "系统没让启动器打开文件夹，手动进游戏目录找 " + key}
         return {"ok": True, "path": path, "label": allow[key]}
 
+    # ── 崩溃日志导出：游戏崩溃时把崩溃原因另存到玩家选的任意位置 ──
+    def _build_crash_export(self, code: int | None = None, gd: str | None = None,
+                            since: float | None = None) -> dict | None:
+        """组装可另存的完整崩溃日志（见 engine/crash.collect_export）。
+
+        这里失败只记日志、返回 None —— 导不出日志不能连崩溃提示一起弄丢。
+        """
+        try:
+            family = self.variant_family() or "full"
+            variant_id = self.resolve_variant_id(family) or family
+            try:
+                rec = jvm_mod.recommend(self.hw, family,
+                                        self.settings.get("memory_mb"),
+                                        bool(self.settings.get("prefer_zgc")))
+            except Exception:
+                rec = {}
+            try:
+                variants = manifest_mod.variant_summary(
+                    self.effective_manifest() or {}, self.tier())
+            except Exception:
+                variants = []
+            st = {"hardware": self.hw or {}, "variant": variant_id,
+                  "variants": variants, "memory": rec,
+                  "bench": self.settings.get("bench") or {}}
+            return crash_mod.collect_export(
+                gd or self.game_dir(), st, VERSION, code=code,
+                stderr_path=os.path.join(appdata_dir(), "game-stderr.log"),
+                launcher_log=self._log_path, since=since)
+        except Exception as e:
+            self._log(f"[crash] 组装崩溃日志失败：{e}")
+            return None
+
+    def export_crash_log(self) -> dict:
+        """把崩溃日志另存到玩家选的位置（macOS / Windows 都用系统保存对话框）。
+
+        崩溃时界面上的「保存崩溃日志…」和设置里的「导出崩溃日志」共用这一个入口。
+        没有内存里的现场（例如重启启动器后）就去磁盘找 crash-reports 里最新一份。
+        """
+        rep = self._last_crash
+        if not rep:
+            rep = self._build_crash_export()
+            self._last_crash = rep
+        if not rep:
+            return {"error": "没有找到崩溃日志（游戏还没崩过，或者日志已经不在了）"}
+        try:
+            import webview as _wv
+        except Exception as e:
+            return {"error": f"没有可用的保存对话框：{e}"}
+        # pywebview 4.x 是 SAVE_DIALOG，5.x 改成 FileDialog.SAVE
+        dlg = getattr(_wv, "SAVE_DIALOG", None)
+        if dlg is None:
+            dlg = getattr(getattr(_wv, "FileDialog", None), "SAVE", None)
+        if dlg is None:
+            return {"error": "当前 pywebview 版本不支持保存对话框"}
+        if not self.win:
+            return {"error": "窗口还没准备好，稍后再试"}
+        home = os.path.expanduser("~")
+        desktop = os.path.join(home, "Desktop")
+        try:
+            picked = self.win.create_file_dialog(
+                dlg, directory=desktop if os.path.isdir(desktop) else home,
+                save_filename=rep.get("name") or "cogcraft-crash.txt")
+        except Exception as e:
+            self._log(f"[crash] 保存对话框打不开：{e}")
+            return {"error": f"打不开保存对话框：{e}"}
+        if not picked:
+            return {"cancel": True}            # 玩家点了取消
+        path = str(picked[0] if isinstance(picked, (list, tuple)) else picked)
+        if not os.path.splitext(path)[1]:
+            path += ".txt"
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(rep.get("text") or "")
+        except Exception as e:
+            self._log(f"[crash] 写崩溃日志失败 {path}：{e}")
+            return {"error": f"写不进去：{e}"}
+        self._log(f"[crash] 崩溃日志已另存：{path}")
+        return {"ok": True, "path": path, "name": os.path.basename(path)}
+
+    def reveal_file(self, path: str) -> dict:
+        """在系统文件管理器里定位文件（macOS open -R / Windows explorer /select）。"""
+        p = (path or "").strip()
+        if not p or len(p) > 1000 or not os.path.exists(p):
+            return {"ok": False, "error": "文件不在了"}
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", p])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", p])
+            else:
+                subprocess.Popen(["xdg-open", os.path.dirname(p) or "."])
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     def set_variant(self, variant_id: str) -> dict:
         """选版本。四个变体都能直接选，一步到位。
 
@@ -1735,6 +1834,8 @@ class Api:
             err_fh = open(err_path, "w", encoding="utf-8", errors="replace")
         except Exception:
             err_fh = None
+        self._last_crash = None
+        self._launch_started_at = time.time()
         self.proc = subprocess.Popen(cmd, cwd=self.game_dir(),
                                      stdout=err_fh or subprocess.DEVNULL,
                                      stderr=subprocess.STDOUT if err_fh else subprocess.DEVNULL,
@@ -1764,12 +1865,25 @@ class Api:
             oom = jvm_mod.scan_log_for_oom(log)
         except Exception:
             pass
-        # 非零退出一定是异常：把日志位置直接说在界面上，省得玩家来问"哪看日志"
+        # 非零退出：先把崩溃现场组装成一份可另存的日志（界面上的「保存崩溃日志…」用）
         if code != 0:
-            text = f"启动失败（代码 {code}）· 详细原因见 launcher.log"
+            self._last_crash = self._build_crash_export(
+                code, gd=gd_launch, since=self._launch_started_at)
+            if self._last_crash:
+                self._log("[crash] 捕获崩溃现场：%s · %s（%s）" % (
+                    self._last_crash.get("kind"), self._last_crash.get("reason"),
+                    os.path.basename(self._last_crash.get("path") or "")))
+        if code != 0:
+            text = (f"游戏崩溃了（代码 {code}）· 可把崩溃日志另存后发给管理员"
+                    if self._last_crash else
+                    f"启动失败（代码 {code}）· 详细原因见 launcher.log")
         else:
             text = f"游戏已退出（代码 {code}）"
         payload = {"phase": "exited", "code": code, "text": text}
+        if self._last_crash:
+            payload["crash"] = {"kind": self._last_crash.get("kind") or "",
+                                "reason": self._last_crash.get("reason") or "",
+                                "name": self._last_crash.get("name") or ""}
         if oom:
             if oom["kind"] == "heap":
                 nxt, msg = jvm_mod.next_xmx_try(rec["xmx_mb"], self.hw)

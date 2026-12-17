@@ -184,6 +184,12 @@ STATES = {
       " st.installed=true; st.pending={files:0,bytes:0,removed:2,verified:230,trusted:0};"
       " render(st); });", "?mock=1"),
 
+    # 崩溃日志条：游戏非零退出时出现，一键另存崩溃原因（macOS / Windows 同款）
+    "30-崩溃日志条": (
+      "window.__onEvent('phase', {phase:'exited', code:1,"
+      " text:'游戏崩溃了（代码 1）· 可把崩溃日志另存后发给管理员',"
+      " crash:{kind:'mixin', reason:'MixinApplyError: Mixin apply failed'}});", "?mock=1"),
+
     # ── 下载详情 ──
     "12-下载详情": ("""
       resetSteps(); window.__busy();

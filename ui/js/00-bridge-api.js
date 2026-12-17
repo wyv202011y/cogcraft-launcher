@@ -59,7 +59,12 @@ function realApi(HWD){
       const su = (window.__SU = window.__SU || {});
       su.applyCalls = (su.applyCalls || 0) + 1;
       return clone(su.applyResult || {ok:false, error:'浏览器预览模式不支持自动更新'});
-    }
+    },
+    // 崩溃日志导出：预览模式没有系统保存框，回一个成功态让 toast / 打开文件夹分支能画出来
+    export_crash_log: async () => clone((window.__CRASH_EXPORT || {
+      ok:true, name:'cogcraft-crash-20261217-191703.txt',
+      path:'/Users/demo/Desktop/cogcraft-crash-20261217-191703.txt'})),
+    reveal_file: async () => ({ok:true})
   };
 }
 
@@ -162,6 +167,10 @@ function mockApi(){
     benchmark: async () => clone(HWD.bench || {ok:false}),
     poll: async () => ({seq:0, kind:null, data:{}}),
     // 浏览器预览：?mock=1&theme=light 看浅色，不带就按深色（和真机默认一致）
-    get_theme: async () => ({theme: /[?&]theme=light/.test(location.search) ? 'light' : 'dark'})
+    get_theme: async () => ({theme: /[?&]theme=light/.test(location.search) ? 'light' : 'dark'}),
+    export_crash_log: async () => clone((window.__CRASH_EXPORT || {
+      ok:true, name:'cogcraft-crash-20261217-191703.txt',
+      path:'C:\\Users\\demo\\Desktop\\cogcraft-crash-20261217-191703.txt'})),
+    reveal_file: async () => ({ok:true})
   };
 }

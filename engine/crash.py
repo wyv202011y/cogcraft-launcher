@@ -213,6 +213,142 @@ def save_local(report: dict, appdata: str) -> str:
     return p
 
 
+def _tail_text(path: str, cap: int) -> str:
+    """读文件末尾 cap 字符（大文件不整份读进来）。"""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        f.seek(max(0, size - cap))
+        return f.read().decode("utf-8", "replace")
+
+
+def collect_export(game_dir: str, state: dict, launcher_ver: str, code: int | None = None,
+                   stderr_path: str | None = None, launcher_log: str | None = None,
+                   since: float | None = None) -> dict | None:
+    """组装「一键另存」用的完整崩溃日志（玩家导出到任意位置发给管理员）。
+
+    与 build() 给工单的精简正文不同，这里是完整证据包：
+      头部摘要（版本 / 退出码 / 内存 / 硬件 / 分类 / 疑似模组）
+      + 完整崩溃报告（crash-reports 最新一份；刚崩的那次没有报告就退回 logs/latest.log）
+      + 游戏进程输出（game-stderr.log 末尾）
+      + 启动器日志（launcher.log 末尾）
+
+    since：本次启动的时间戳（秒）。给了就只认这之后写出的崩溃报告 / latest.log；
+    不给（例如重启启动器后在设置里点导出）只认 crash-reports 里现成的报告 ——
+    没有崩溃报告就不算崩溃，别把一份正常的 latest.log 当崩溃日志导出。
+    没有任何证据时返回 None。
+    """
+    gd = game_dir or ""
+    crash_path, crash_text = "", ""
+
+    cr = os.path.join(gd, "crash-reports")
+    cands = []
+    if os.path.isdir(cr):
+        for f in os.listdir(cr):
+            if not f.endswith(".txt"):
+                continue
+            p = os.path.join(cr, f)
+            try:
+                mt = os.path.getmtime(p)
+            except OSError:
+                continue
+            if since is not None and mt < since - 5:
+                continue
+            cands.append((mt, p))
+    cands.sort(reverse=True)
+    if cands:
+        crash_path = cands[0][1]
+        try:
+            crash_text = _read_head_tail(crash_path, 400_000)
+        except OSError:
+            crash_text = ""
+
+    if not crash_text and since is not None:
+        lg = os.path.join(gd, "logs", "latest.log")
+        if os.path.isfile(lg):
+            try:
+                mt = os.path.getmtime(lg)
+            except OSError:
+                mt = 0
+            if mt >= since - 5:
+                crash_path = lg
+                try:
+                    crash_text = _read_head_tail(lg, 400_000)
+                except OSError:
+                    crash_text = ""
+
+    stderr_text = ""
+    if stderr_path and os.path.isfile(stderr_path):
+        try:
+            stderr_text = _tail_text(stderr_path, 20_000)
+        except OSError:
+            pass
+
+    if not crash_text and (since is None or not stderr_text.strip()):
+        return None
+
+    main_text = crash_text or stderr_text
+    kind, reason = classify(main_text)
+    sus = suspect_mods(main_text)
+
+    hw = state.get("hardware") or {}
+    mem = state.get("memory") or {}
+    java = hw.get("java") or {}
+    cpu = hw.get("cpu") or {}
+    ram = hw.get("ram") or {}
+    gpu = ", ".join(g.get("name", "?") for g in (hw.get("gpu") or [])[:2])
+    variant = state.get("variant") or "?"
+    mods_count = 0
+    for v in (state.get("variants") or []):
+        if v.get("id") == variant:
+            mods_count = v.get("mods_count") or 0
+
+    import platform as _pf
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "════════ CogCraft 崩溃日志 ════════",
+        f"时间：{ts}",
+        f"启动器：{launcher_ver} · {_pf.system()} {_pf.release()} {_pf.machine()}",
+        f"客户端：{variant}（{mods_count} 模组）",
+    ]
+    if code is not None:
+        lines.append(f"退出码：{code}")
+    lines += [
+        f"内存：-Xmx{mem.get('xmx_mb', '?')}M · {mem.get('gc', '?')}",
+        f"Java：{java.get('version', '?')}（{java.get('bits', '?')} 位）",
+        f"CPU：{cpu.get('name', '?')}（{cpu.get('threads', '?')} 线程）",
+        f"系统内存：{int(((ram.get('total_mb') or 0)) / 1024)} GB",
+        f"显卡：{gpu}",
+        f"崩溃类型：{kind}",
+        f"原因：{reason}",
+    ]
+    if sus:
+        lines.append("疑似相关模组：" + "、".join(sus))
+    lines.append("")
+    if crash_text:
+        lines += [f"──────── 崩溃报告（{os.path.basename(crash_path)}）────────",
+                  crash_text]
+    if stderr_text.strip():
+        lines += ["", "──────── 游戏进程输出（game-stderr.log 末尾）────────", stderr_text]
+    launcher_text = ""
+    if launcher_log and os.path.isfile(launcher_log):
+        try:
+            launcher_text = _tail_text(launcher_log, 12_000)
+        except OSError:
+            pass
+    if launcher_text.strip():
+        lines += ["", "──────── 启动器日志（launcher.log 末尾）────────", launcher_text]
+
+    text = "\n".join(lines) + "\n"
+    return {
+        "name": "cogcraft-crash-%s.txt" % time.strftime("%Y%m%d-%H%M%S"),
+        "text": text,
+        "kind": kind,
+        "reason": reason,
+        "path": crash_path,
+        "at": ts,
+    }
+
+
 def upload(report: dict, endpoint: str, timeout: float = 15.0) -> dict:
     """上传到官网。失败不抛异常，返回 {ok:False,error}，由界面决定怎么提示。"""
     import urllib.request

@@ -50,6 +50,7 @@ function handleEvent(kind, data){
       document.getElementById('app').classList.remove('busy');
     }
     if (p === 'launching') {
+      renderCrashBar(null);          // 重新启动：收起上一次的崩溃条
       setBar('indet');
       $('pText').textContent = '正在启动游戏…';
       $('pPct').textContent = '';
@@ -83,12 +84,63 @@ function handleEvent(kind, data){
         $('pText').textContent = data.text;
         setBar('error');
       } else {
-        setBar('done');
+        setBar(data.crash ? 'error' : 'done');
         $('pText').textContent = data.text;
       }
+      // 非零退出且后端抓到了崩溃现场：亮出「保存崩溃日志…」条
+      renderCrashBar(data.crash || null);
     }
   }
 }
+
+// ── 崩溃日志条（游戏崩溃时出现）：把崩溃原因另存到玩家选的任意位置 ──
+// 后端 export_crash_log() 弹系统保存对话框（macOS / Windows 都有），默认落在桌面，
+// 文件名 cogcraft-crash-<时间>.txt；玩家想存哪就存哪，不用再去软件包里翻。
+let _crashSavedPath = '';
+function renderCrashBar(crash){
+  const bar = $('crashBar');
+  if (!bar) return;
+  if (!crash){ bar.hidden = true; return; }
+  const bits = [];
+  if (crash.kind && crash.kind !== 'unknown') bits.push('类型 ' + crash.kind);
+  if (crash.reason) bits.push(crash.reason);
+  $('crashSub').textContent = bits.join(' · ') || '已捕获崩溃现场，可另存后发给管理员';
+  bar.hidden = false;
+  _crashSavedPath = '';
+  const op = $('btnCrashOpen');
+  if (op) op.hidden = true;
+}
+async function crashExport(){
+  const btns = [$('btnCrashSave'), $('btnCrashExport')].filter(Boolean);
+  btns.forEach(b => { b.disabled = true; });
+  try {
+    const r = await api.export_crash_log();
+    if (r && r.cancel) return;                       // 玩家在保存框里点了取消
+    if (!r || r.error){ toast((r && r.error) || '导出崩溃日志失败'); return; }
+    _crashSavedPath = r.path || '';
+    toast('已保存崩溃日志');
+    const pt = $('pText');
+    if (pt && r.name) pt.textContent = '已保存崩溃日志：' + r.name;
+    const op = $('btnCrashOpen');
+    if (op && _crashSavedPath) op.hidden = false;
+  } catch (e) {
+    toast('导出崩溃日志失败：' + ((e && e.message) || e));
+  } finally {
+    btns.forEach(b => { b.disabled = false; });
+  }
+}
+(function bindCrashUI(){
+  const save = $('btnCrashSave');
+  if (save) save.onclick = crashExport;
+  const exp = $('btnCrashExport');
+  if (exp) exp.onclick = crashExport;
+  const op = $('btnCrashOpen');
+  if (op) op.onclick = async () => {
+    if (!_crashSavedPath) return;
+    const r = await api.reveal_file(_crashSavedPath);
+    if (r && r.ok === false) toast(r.error || '打不开文件夹');
+  };
+})();
 
 // 依旧挂上推送通道：能推就推（Windows 上通常可用），推不到也无所谓，轮询在跑
 window.__onEvent = handleEvent;

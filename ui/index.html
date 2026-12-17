@@ -80,6 +80,18 @@
       <div class="ptxt"><span id="pText">正在检查客户端文件</span><span id="pPct"></span></div>
     </div>
 
+    <!-- 崩溃日志条：只在游戏崩溃（退出码非 0）时出现，由 02-events.js 控制显示 -->
+    <div class="crashbar" id="crashBar" hidden>
+      <div class="cbinfo">
+        <b>检测到游戏崩溃</b>
+        <span id="crashSub"></span>
+      </div>
+      <div class="cbacts">
+        <button type="button" class="btn sub diagbtn" id="btnCrashSave">保存崩溃日志…</button>
+        <button type="button" class="btn sub diagbtn" id="btnCrashOpen" hidden>打开文件夹</button>
+      </div>
+    </div>
+
     <button class="btn" id="btnMain" disabled>请稍候</button>
     <!-- 桥接不上时才露出来：把环境信息粘给管理员，比「请重启应用」有用 -->
     <button class="btn sub diagbtn" id="btnDiag" hidden>复制诊断信息</button>
@@ -165,6 +177,7 @@
     <div class="pfoot">
       <button class="btn sub" id="btnReset">恢复推荐</button>
       <button class="btn sub" id="btnOnboard" style="width:96px">重新引导</button>
+      <button class="btn sub" id="btnCrashExport" style="width:auto;padding:0 16px">导出崩溃日志</button>
       <div class="spacer"></div>
       <button class="btn sub" id="btnClosePanel" style="width:110px">关闭</button>
     </div>

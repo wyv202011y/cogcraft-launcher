@@ -267,20 +267,31 @@ def clear_start_marker(state_dir: str, version: str) -> None:
 # ────────────────────────── 接手脚本 ──────────────────────────
 
 _BASH_TMPL = r"""#!/bin/bash
-# 由 cogcraft 启动器自动生成，唯一职责：等旧进程退出 → 换目录 → 拉起新版 → 验证 → 必要时回滚。
+# 由 cogcraft 启动器自动生成，唯一职责：等旧进程退出 → 换目录 → 搬用户数据 → 告诉玩家重新打开。
+# 不自动拉起新版：macOS 的 open/Gatekeeper/签名没法在真机外验证，宁可少做一步，
+# 玩家看到系统对话框自己点开。备份留着，下次新版启动成功时由 cleanup_leftovers() 清。
 # 不用 set -e：任何一步失败都必须走到回滚，而不是直接退出。
 set -u
 LOG=__LOG__
 TARGET=__TARGET__
 NEW=__NEW__
 BAK=__BAK__
-MARKER=__MARKER__
 PID=__PID__
 APP=__APP__
 
 mkdir -p "$(dirname "$LOG")"
 exec >> "$LOG" 2>&1
 echo "=== $(date '+%F %T') 开始自更新 → $APP ==="
+
+notify() {
+  # 系统对话框：脚本和启动器进程无关，只能这样「告诉用户」。osascript 是 macOS 自带；
+  # 没有/失败都不影响更新结果（test 里用假 osascript 记录参数）。
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e "display dialog \"$1\" with title \"CogCraft 更新\" buttons {\"好\"} default button 1" >/dev/null 2>&1 || true
+  else
+    echo "通知：$1"
+  fi
+}
 
 # 1) 等旧进程真的退出（按 PID，避免误伤用户另开的实例）
 # 注意：进程死了但父进程还没收尸时是僵尸（Z），kill -0 依然成功。
@@ -304,7 +315,7 @@ if alive; then
 fi
 echo "旧进程已退出"
 
-# 2) 旧版本改名当备份（同卷 rename 是瞬时的；不删，这是回滚点）
+# 2) 旧版本改名当备份（同卷 rename 是瞬时的；先不删，留着当回滚点）
 rm -rf "$BAK"
 mkdir -p "$(dirname "$BAK")"
 if ! mv "$TARGET" "$BAK"; then
@@ -312,42 +323,45 @@ if ! mv "$TARGET" "$BAK"; then
   exit 1
 fi
 
+rollback() {
+  # $1 = 对话框文案
+  rm -rf "$TARGET"
+  if mv "$BAK" "$TARGET"; then
+    echo "已回滚到旧版本"
+  else
+    echo "回滚失败！旧版本还在 $BAK，手动改名回来即可"
+  fi
+  notify "$1"
+  exit 1
+}
+
 # 3) 新版就位
 if ! mv "$NEW" "$TARGET"; then
   echo "新版就位失败，回滚"
-  mv "$BAK" "$TARGET" && open "$TARGET"
-  exit 1
+  rollback "CogCraft 更新未完成，已恢复到旧版本。请重新打开应用。"
 fi
 
 # 3.2) 去掉下载带来的隔离属性。替换上去的 .app 是「非 App Store、无签名」的包，
-#      一旦带上 com.apple.quarantine，open 会被 Gatekeeper 拦成「无法验证开发者」，
-#      表现是新版起不来 → 被判定启动失败 → 回滚，玩家永远升不上去。
+#      一旦带上 com.apple.quarantine，open 会被 Gatekeeper 拦成「无法验证开发者」。
 command -v xattr >/dev/null 2>&1 && xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
 
-# 3.5) macOS 的数据（设置/缓存/证书）存在 app 内部，换包时必须跟着搬。
-#      不搬的话：新 app 是全新的空目录，用户设置、Java 路径、证书全没了；
-#      更糟的是下面成功后 rm -rf 备份，数据就永久丢了。
+# 3.5) macOS 的数据（设置/证书/资源）存在 app 内部，换包时必须跟着搬。
+#      路径由启动器按「实际数据目录」算好传进来 —— 不能写死：PyInstaller 6 的
+#      _MEIPASS 在 Contents/Frameworks，数据实际在 Frameworks/data；老脚本只搬
+#      Resources/data，等于什么都没搬（设置/资源全丢，客户端整套重下）。
+#      迁移失败必须回滚：绝不能把数据留在备份里、然后备份被删。
 __KEEP_BLOCK__
-
-# 4) 拉起新版，等它自报启动成功
-rm -f "$MARKER"
-open "$TARGET"
-i=0
-while [ $i -lt __WAIT_BOOT__ ]; do
-  [ -f "$MARKER" ] && break
-  sleep 1
-  i=$((i + 1))
-done
-
-if [ -f "$MARKER" ]; then
-  echo "更新成功，新版本已正常启动；清理备份"
-  rm -rf "$BAK"
-  rmdir "$(dirname "$NEW")" 2>/dev/null
-else
-  echo "新版 __WAIT_BOOT__ 秒内没有启动成功，回滚"
-  rm -rf "$TARGET"
-  mv "$BAK" "$TARGET" && open "$TARGET"
+if [ "${KEEP_FAIL:-0}" != 0 ]; then
+  echo "用户数据迁移失败，回滚（备份里数据完好）"
+  rollback "CogCraft 更新未完成，已恢复到旧版本。请重新打开应用。"
 fi
+
+# 4) 不自动拉起新版：告诉玩家自己重新打开。
+#    备份 $BAK 留到下次启动由 cleanup_leftovers() 清 —— 新版万一没起来，
+#    回滚点也还在（.cogcraft-old/<app>）。
+echo "更新成功（$APP 已就位），等待用户重新打开；备份留待下次启动清理"
+notify "CogCraft 已更新到 $APP。请重新打开应用。"
+exit 0
 """
 
 _BAT_TMPL = r"""@echo off
@@ -433,8 +447,77 @@ def _winq(p: str) -> str:
     return str(p).replace("%", "%%").replace('"', "")
 
 
-# macOS 上跟着 app 一起被替换掉、但必须保下来的目录（相对替换单元）
-KEEP_DIRS_MAC = (os.path.join("Contents", "Resources", "data"),)
+# macOS 上跟着 app 一起被替换掉、但必须保下来的目录（相对替换单元）。
+# 真正用哪个由 keep_dirs_for() 从运行时数据目录反推；这里是兜底/老位置清单：
+#   Contents/Frameworks/data —— PyInstaller 6 的 sys._MEIPASS 在 Contents/Frameworks，
+#      app 的 data 实际落在那里（1.2.12 及更早只搬 Resources/data → 搬了个空）。
+#   Contents/Resources/data  —— 更早的布局/手动放过去的。
+KEEP_DIRS_MAC = (
+    os.path.join("Contents", "Frameworks", "data"),
+    os.path.join("Contents", "Resources", "data"),
+)
+
+
+def keep_dirs_for(root: str, data_dir: str) -> list[str]:
+    """换包时要跟着搬的用户数据目录（相对替换单元），从运行时真实路径反推，不写死。"""
+    rels: list[str] = []
+    if data_dir:
+        try:
+            rel = os.path.relpath(os.path.realpath(data_dir), os.path.realpath(root))
+            if rel not in (".", "") and not rel.startswith("..") and rel not in rels:
+                rels.append(rel)
+        except (ValueError, OSError):
+            pass
+    if not rels:
+        rels = list(KEEP_DIRS_MAC)
+    return rels
+
+
+def adopt_legacy_data(root: str = "", data_dir: str = "") -> str:
+    """启动时把旧更新脚本漏搬的用户数据找回来（仅 macOS，仅当当前数据目录为空）。
+
+    1.2.12 及更早的更新脚本以为数据在 Contents/Resources/data，实际在
+    Contents/Frameworks/data（见 KEEP_DIRS_MAC 注释）。从那种版本升上来时，
+    数据可能还留在：
+        - 同级 .cogcraft-old/<app 名>/Contents/Frameworks/data（备份里的旧 app）
+        - 同级 .cogcraft-old/<app 名>/Contents/Resources/data
+        - 当前 app 的 Contents/Resources/data
+    必须在 cleanup_leftovers() 删备份之前调用。返回来源路径，没搬返回 ""。
+    """
+    if sys.platform != "darwin":
+        return ""
+    root = root or install_root()
+    if not root:
+        return ""
+    cur = data_dir or os.path.join(root, "Contents", "Frameworks", "data")
+
+    def empty(d: str) -> bool:
+        try:
+            return not os.path.isdir(d) or not os.listdir(d)
+        except OSError:
+            return True
+
+    if not empty(cur):
+        return ""
+    sib = os.path.dirname(root)
+    appname = os.path.basename(root)
+    cands = [
+        os.path.join(sib, ".cogcraft-old", appname, "Contents", "Frameworks", "data"),
+        os.path.join(sib, ".cogcraft-old", appname, "Contents", "Resources", "data"),
+        os.path.join(root, "Contents", "Resources", "data"),
+    ]
+    for c in cands:
+        try:
+            if os.path.realpath(c) == os.path.realpath(cur) or empty(c):
+                continue
+            os.makedirs(os.path.dirname(cur), exist_ok=True)
+            if os.path.isdir(cur):
+                shutil.rmtree(cur, ignore_errors=True)   # 空壳目录，腾位置
+            shutil.move(c, cur)
+            return c
+        except OSError:
+            continue
+    return ""
 
 
 def download_dir(root: str) -> str:
@@ -459,14 +542,14 @@ def build_script(root: str, state_dir: str, version: str, pid: int | None = None
 
     if keep_dirs is None:
         keep_dirs = KEEP_DIRS_MAC if sys.platform == "darwin" else ()
-    keep_block = ""
+    keep_block = "KEEP_FAIL=0\n"
     for rel in keep_dirs:
         keep_block += (
             f'if [ -d "$BAK/{rel}" ]; then\n'
             f'  rm -rf "$TARGET/{rel}"\n'
             f'  mkdir -p "$(dirname "$TARGET/{rel}")"\n'
             f'  if mv "$BAK/{rel}" "$TARGET/{rel}"; then echo "用户数据已跟着搬到新版：{rel}";\n'
-            f'  else echo "警告：用户数据迁移失败，备份目录暂不删除"; fi\n'
+            f'  else echo "用户数据迁移失败：{rel}"; KEEP_FAIL=1; fi\n'
             f'fi\n'
         )
 

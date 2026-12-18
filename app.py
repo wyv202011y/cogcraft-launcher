@@ -43,11 +43,13 @@ import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.12"
+VERSION = "1.2.13"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
 LAUNCHER_META_URL = "https://www.cogcraft.top/client/launcher/latest.json"
+# 手动下载兜底页：官网 /client/ 是没有首页的静态目录（nginx 403），指向 GitHub Release。
+FALLBACK_DOWNLOAD_URL = "https://github.com/wyv202011y/cogcraft-launcher/releases/latest"
 # 运行中重查清单的间隔（秒）。用户明确要求「不重启客户端也能收到下发的更新」，
 # 所以不能只在启动时查一次。默认 5 分钟；带 If-None-Match 条件请求，
 # 线上没改就回 304（几十字节），不会白耗玩家流量。
@@ -940,7 +942,7 @@ class Api:
         pf = selfupdate_mod.preflight()
         out = {"ok": bool(pf.get("ok")), "reason": pf.get("reason") or ""}
         if not out["ok"]:
-            out["fallback_url"] = "https://www.cogcraft.top/#download"
+            out["fallback_url"] = FALLBACK_DOWNLOAD_URL
         return out
 
     def prepare_update(self) -> dict:
@@ -952,7 +954,7 @@ class Api:
         pf = selfupdate_mod.preflight()
         if not pf.get("ok"):
             return {"ok": False, "error": pf.get("reason") or "当前环境不支持自动更新",
-                    "fallback": True, "fallback_url": "https://www.cogcraft.top/#download"}
+                    "fallback": True, "fallback_url": FALLBACK_DOWNLOAD_URL}
         if self._su_thread and self._su_thread.is_alive():
             return {"ok": True, "already": True}
         self.su_state = {"phase": "downloading", "pct": 0.0, "text": "准备下载…",
@@ -1011,8 +1013,13 @@ class Api:
         try:
             # 状态目录必须用「app 外面」的那个：macOS 的数据在 app 内部，
             # 换包时会被搬走/覆盖，日志和启动标记放里面会丢。
+            # 要搬的数据目录按运行时真实位置反推（macOS 数据在 app 内，
+            # 但具体是 Contents/Frameworks/data —— 不能写死路径）
+            keep = selfupdate_mod.keep_dirs_for(pf["root"], appdata_dir()) \
+                if sys.platform == "darwin" else ()
             script, argv = selfupdate_mod.build_script(
-                pf["root"], userdata_dir(), str(st.get("version") or ""), pid=os.getpid())
+                pf["root"], userdata_dir(), str(st.get("version") or ""),
+                pid=os.getpid(), keep_dirs=keep)
             selfupdate_mod.spawn_script(script, argv)
         except Exception as e:
             self._log(f"[selfupdate] 拉起更新脚本失败: {e}")
@@ -1034,7 +1041,7 @@ class Api:
         """
         # 兜底：官网 /client/ 是个没有首页的静态目录（nginx 403），手动下载改为 GitHub Release 页
         url = ((self.manifest or {}).get("links") or {}).get("download") \
-            or "https://github.com/wyv202011y/cogcraft-launcher/releases/latest"
+            or FALLBACK_DOWNLOAD_URL
         return self.open_url(url)
 
     # ── 设置修改 ──
@@ -1909,6 +1916,15 @@ def main():
     # 系统这时要求退出（注销/关机/被 kill）同样得立刻响应。
     shutdown_mod.install_signals()
 
+    # 先救数据、再谈清理：老版更新脚本（≤1.2.12）以为数据在 Contents/Resources/data，
+    # 实际在 Contents/Frameworks/data，换包时没搬走。数据还躺在 .cogcraft-old 备份里，
+    # 而下面的 cleanup_leftovers() 会删掉备份 —— 必须赶在它之前搬回来。
+    rescued = ""
+    try:
+        rescued = selfupdate_mod.adopt_legacy_data(data_dir=bundle_data_dir() or "")
+    except Exception:
+        rescued = ""
+
     # 老版本把数据放在用户目录，新版本搬进 .app：只做一次，失败也只是继续用老位置
     mig = migrate_legacy_data()
     api = Api()
@@ -1939,6 +1955,8 @@ def main():
         api._log(f"[selfupdate] 清理残留失败（不影响使用）: {e}")
     if mig:
         api._log(f"[migrate] {mig} → 数据目录 {appdata_dir()}")
+    if rescued:
+        api._log(f"[selfupdate] 从旧备份救回用户数据：{rescued} → {bundle_data_dir()}")
     # 每次启动都查一遍（用户要求）：丢后台，桥和界面都不等它
     api._run_bg(lambda: api._safe_check_updates(True))
     # 然后挂着定时重查：线上发了新东西，用户不重启客户端也能看到提示

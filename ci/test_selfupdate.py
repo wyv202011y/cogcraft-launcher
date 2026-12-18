@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """selfupdate 安装环节的回归测试（在本机 Linux 上跑，模拟 macOS 的替换流程）。
 
-测的是「会毁掉启动器」的那部分逻辑，所以重点在两条路：
-    成功：旧进程退出 → 换目录 → 新版写启动标记 → 删备份
-    回滚：新版起不来（不写标记）→ 目录换回去 → 旧版重新拉起
+测的是「会毁掉启动器 / 会丢用户数据」的那部分逻辑：
 
-用假的 `open` 顶替 macOS 的 open：真 open 会去启动 .app，假的就是把里面的
-可执行文件跑起来。这样 Linux 上就能把整条链路走完，不需要 mac 机器。
+    成功：旧进程退出 → 换目录 → 搬用户数据（实际在 Contents/Frameworks/data）
+          → 弹窗告知玩家重新打开（不自动拉起）→ 备份留到下次启动清
+    回滚：数据迁移失败 → 目录换回旧版 → 弹窗告知「更新未完成」
+    超时：旧进程赖着不走 → 一个文件都不动
+    救数据：旧脚本没搬、数据躺在床上级 .cogcraft-old 备份里 → 启动时搬回来
+
+macOS 的脚本不再用 `open` 拉起新版（没法在真机外验证 Gatekeeper/签名/启动时序，
+玩家看到系统对话框自己点开）；系统对话框用假 `osascript` 记录参数来断言。
 
 跑法：python3 ci/test_selfupdate.py
 """
@@ -31,6 +35,7 @@ import selfupdate as su  # noqa: E402
 import assets as assets_mod  # noqa: E402
 
 RESULTS: list[tuple[bool, str]] = []
+NOTIFY_FILE = ""
 
 
 def ck(label: str, cond, extra: str = "") -> None:
@@ -43,7 +48,6 @@ def fake_unit(work: str, name: str, tag: str, writes_marker: bool) -> str:
     unit = os.path.join(work, name)
     exe = os.path.join(unit, "Contents", "MacOS", "cogcraft")
     os.makedirs(os.path.dirname(exe), exist_ok=True)
-    # 真实的新版本由 write_start_marker() 建目录再写文件，这里照做
     marker_line = ('mkdir -p "$(dirname "$FAKE_MARKER")" && touch "$FAKE_MARKER"'
                    if writes_marker else "true")
     with open(exe, "w", encoding="utf-8") as f:
@@ -65,48 +69,59 @@ def make_zip(unit: str, zip_path: str) -> str:
     return zip_path
 
 
-def install_fake_open(bindir: str) -> None:
-    """假 open：把 <bundle>/Contents/MacOS/cogcraft 拉起来（macOS open 的等价物）。"""
-    p = os.path.join(bindir, "open")
+def install_fake_osascript(bindir: str) -> None:
+    """假 osascript：把参数追加进 NOTIFY_FILE，不到处弹窗。"""
+    p = os.path.join(bindir, "osascript")
     with open(p, "w", encoding="utf-8") as f:
         f.write('#!/bin/bash\n'
-                'T="$1"\n'
-                'E="$T/Contents/MacOS/cogcraft"\n'
-                '[ -x "$E" ] && ( "$E" >/dev/null 2>&1 & )\n'
+                f'printf "%s\\n" "$*" >> "{NOTIFY_FILE}" 2>/dev/null\n'
                 'exit 0\n')
     os.chmod(p, 0o755)
 
 
-def wait_for(pred, timeout: float, step: float = 0.2) -> bool:
-    end = time.time() + timeout
-    while time.time() < end:
-        if pred():
-            return True
-        time.sleep(step)
-    return pred()
+def notify_text() -> str:
+    try:
+        with open(NOTIFY_FILE, encoding="utf-8") as f:
+            lines = [ln for ln in f.read().splitlines() if ln.strip()]
+        return lines[-1] if lines else ""
+    except OSError:
+        return ""
+
+
+def clear_notify() -> None:
+    try:
+        with open(NOTIFY_FILE, "w", encoding="utf-8") as f:
+            f.write("")
+    except OSError:
+        pass
+
+
+def write_data(unit_dir: str, rel: str, name: str, content: str) -> str:
+    p = os.path.join(unit_dir, *rel.split("/"), *name.split("/"))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(content)
+    return p
 
 
 def main() -> int:
+    global NOTIFY_FILE
     work = tempfile.mkdtemp(prefix="su_test_")
     bindir = os.path.join(work, "bin")
     state = os.path.join(work, "state")
     apps = os.path.join(work, "apps")
+    NOTIFY_FILE = os.path.join(work, "notify.log")
     for d in (bindir, state, apps):
         os.makedirs(d, exist_ok=True)
-    install_fake_open(bindir)
+    install_fake_osascript(bindir)
     os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
 
     # 全部按 macOS 走（Linux 上没有 .app，但目录语义一致）
     su.sys.platform = "darwin"
     su.WAIT_EXIT_SEC = 8
-    su.WAIT_BOOT_SEC = 6
 
     root = os.path.join(apps, "cogcraft.app")
     fake_unit(apps, "cogcraft.app", "OLD", writes_marker=False)
-    try:
-        os.makedirs(root)
-    except FileExistsError:
-        pass
 
     # ── 1. 结构校验 ────────────────────────────────────────────
     print("\n【1】更新包结构校验")
@@ -153,10 +168,12 @@ def main() -> int:
         raised = True
     ck("顶层目录不唯一的包被拒绝", raised)
 
-    # ── 2. 成功路径 ────────────────────────────────────────────
-    print("\n【2】成功路径：旧进程退出 → 换目录 → 新版报活 → 删备份")
-    # 旧版里有用户数据（macOS 的数据就在 app 内部，换包时必须保住）
-    datadir = os.path.join(root, "Contents", "Resources", "data")
+    # ── 2. 成功路径（数据实际在 Contents/Frameworks/data）────────
+    print("\n【2】成功路径：旧进程退出 → 换目录 → 搬 Frameworks/data → 弹窗让玩家重开")
+    # PyInstaller 6 的 _MEIPASS 在 Contents/Frameworks → appdata_dir() = Frameworks/data
+    # （1.2.12 及更早的脚本以为在 Resources/data，永远搬不到 → 数据全丢）
+    rel_fw = os.path.join("Contents", "Frameworks", "data")
+    datadir = os.path.join(root, rel_fw)
     os.makedirs(datadir, exist_ok=True)
     with open(os.path.join(datadir, "settings.json"), "w", encoding="utf-8") as f:
         f.write('{"player":"王樱博","mem":8192}')
@@ -164,66 +181,77 @@ def main() -> int:
     old_proc = subprocess.Popen(["sleep", "30"])
     new = su.unpack(zgood, root)
     ck("新版包里没有 data 目录（所以必须靠脚本搬）",
-       not os.path.isdir(os.path.join(new, "Contents", "Resources", "data")))
-    marker = su.marker_path(state, "1.0.8")
-    script, argv = su.build_script(root, state, "1.0.8", pid=old_proc.pid)
+       not os.path.isdir(os.path.join(new, "Contents", "Frameworks", "data")))
+    clear_notify()
+    keep = su.keep_dirs_for(root, datadir)
+    ck("keep_dirs_for 按真实数据目录算出 Contents/Frameworks/data",
+       keep == [rel_fw], str(keep))
+    script, argv = su.build_script(root, state, "1.0.8", pid=old_proc.pid, keep_dirs=keep)
     ck("生成了接手脚本", os.path.exists(script), os.path.basename(script))
     ck("脚本语法正确（bash -n）",
        subprocess.run(["bash", "-n", script]).returncode == 0)
     src = open(script, encoding="utf-8").read()
     ck("脚本按 PID 等旧进程（不会误伤另一个实例）", "kill -0" in src and str(old_proc.pid) in src)
     ck("脚本先备份再就位（有回滚点）", src.index('mv "$TARGET" "$BAK"') < src.index('mv "$NEW" "$TARGET"'))
+    ck("脚本不再自动拉起新版（不含 open \"$TARGET\"）", 'open "$TARGET"' not in src)
 
-    env = dict(os.environ, FAKE_MARKER=marker)
-    stdouth = open(os.path.join(work, "p1.out"), "w")
-    runner = subprocess.Popen(argv, env=env, stdout=stdouth, stderr=subprocess.STDOUT)
+    runner = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     time.sleep(1.5)
     old_proc.kill()                       # 模拟用户关掉启动器
     old_proc.wait()                       # 必须收尸：僵尸进程 kill -0 仍然成功
-    ck("旧进程退出前没有动过文件（还在等）", os.path.exists(os.path.join(root, "Contents", "version.txt"))
-       and open(os.path.join(root, "Contents", "version.txt")).read() == "OLD")
+    ck("旧进程退出前没有动过文件（还在等）",
+       open(os.path.join(root, "Contents", "version.txt")).read() == "OLD")
     runner.wait(timeout=40)
-    stdouth.close()
 
     ver_txt = open(os.path.join(root, "Contents", "version.txt")).read()
     ck("目录已换成新版", ver_txt == "NEW", f"version.txt={ver_txt}")
-    ck("旧版备份被清理", not os.path.exists(su.backup_path(root)))
-    ck("staging 已消失", not os.path.exists(su.staging_path(root)))
+    ck("没有自动拉起新版（没写启动标记）", not os.path.exists(su.marker_path(state, "1.0.8")))
+    ck("备份留着当回滚点（下次启动由 cleanup_leftovers 清）",
+       os.path.isdir(su.backup_path(root)))
     log = open(os.path.join(state, "update.log"), encoding="utf-8").read()
     ck("日志记录了全过程", "旧进程已退出" in log and "更新成功" in log)
-    # 最关键的一条：换包不能把用户数据弄丢（否则更新一次设置全没）
-    kept = os.path.join(root, "Contents", "Resources", "data", "settings.json")
-    ck("用户数据跟着搬到了新版", os.path.exists(kept))
+    kept = os.path.join(root, rel_fw, "settings.json")
+    ck("Frameworks/data 跟着搬到了新版（资源/设置不丢）", os.path.exists(kept))
     if os.path.exists(kept):
         ck("用户数据内容完好", "王樱博" in open(kept, encoding="utf-8").read())
     ck("日志里记录了数据搬迁", "用户数据已跟着搬到新版" in log)
+    nt = notify_text()
+    ck("弹窗告知玩家重新打开（带版本号）", "已更新到 1.0.8" in nt and "请重新打开" in nt, nt[:80])
+    # 下一轮启动的清理会把备份删掉
+    gn = su.cleanup_leftovers(root)
+    ck("下次启动清掉备份（不留垃圾）", not os.path.exists(su.backup_path(root)) and gn)
 
-    # ── 3. 回滚路径 ────────────────────────────────────────────
-    print("\n【3】回滚路径：新版起不来 → 换回旧版")
-    # 把目录恢复成「旧版」，再造一个「不会写标记」的新包
+    # ── 3. 回滚路径：数据搬不动 → 换回旧版，数据还在 ─────────────
+    print("\n【3】回滚路径：数据迁移失败 → 换回旧版，备份里的数据完好")
     shutil.rmtree(root)
     fake_unit(apps, "cogcraft.app", "OLD2", writes_marker=False)
-    zbad2 = make_zip(fake_unit(work, "broken/cogcraft.app", "BROKEN", False),
-                     os.path.join(work, "broken.zip"))
-    su.unpack(zbad2, root)
+    write_data(root, "Contents/Frameworks/data", "settings.json", '{"who":"阿博"}')
+    # 让搬数据必失败：旧 app 的 Frameworks 目录设成只读 → mv 源目录时没权限删条目
+    old_fw = os.path.join(root, "Contents", "Frameworks")
+    os.chmod(old_fw, 0o555)
 
     old_proc2 = subprocess.Popen(["sleep", "30"])
-    marker2 = su.marker_path(state, "1.0.9")
-    script2, argv2 = su.build_script(root, state, "1.0.9", pid=old_proc2.pid)
-    env2 = dict(os.environ, FAKE_MARKER=marker2)
-    out2 = open(os.path.join(work, "p2.out"), "w")
-    runner2 = subprocess.Popen(argv2, env=env2, stdout=out2, stderr=subprocess.STDOUT)
+    su.unpack(zgood, root)
+    clear_notify()
+    script2, argv2 = su.build_script(root, state, "1.0.9", pid=old_proc2.pid,
+                                     keep_dirs=su.keep_dirs_for(root, os.path.join(root, rel_fw)))
+    runner2 = subprocess.Popen(argv2, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     time.sleep(1.0)
     old_proc2.kill()
     old_proc2.wait()
-    runner2.wait(timeout=60)
-    out2.close()
+    runner2.wait(timeout=40)
 
     ver2 = open(os.path.join(root, "Contents", "version.txt")).read()
-    ck("新版没起来时目录被换回旧版", ver2 == "OLD2", f"version.txt={ver2}")
-    ck("备份被还原（不是被删）", not os.path.exists(su.backup_path(root)))
+    ck("数据迁移失败时目录被换回旧版", ver2 == "OLD2", f"version.txt={ver2}")
+    ck("回滚后原数据完好", os.path.exists(os.path.join(root, rel_fw, "settings.json")))
+    ck("回滚后备份已还原（没有残留 .cogcraft-old 目录）",
+       not os.path.exists(su.backup_path(root)))
     log2 = open(os.path.join(state, "update.log"), encoding="utf-8").read()
     ck("日志里有回滚记录", "回滚" in log2)
+    nt2 = notify_text()
+    ck("回滚也弹窗告知（更新未完成、请重新打开）",
+       "更新未完成" in nt2 and "请重新打开" in nt2, nt2[:80])
+    os.chmod(old_fw, 0o755)
 
     # ── 4. 超时放弃：旧进程赖着不走，一个文件都不许动 ────────────
     print("\n【4】旧进程不退出 → 放弃，且不动任何文件")
@@ -233,8 +261,7 @@ def main() -> int:
     su.unpack(zgood, root)
     stubborn = subprocess.Popen(["sleep", "60"])
     script3, argv3 = su.build_script(root, state, "1.1.0", pid=stubborn.pid)
-    r3 = subprocess.run(argv3, env=dict(os.environ, FAKE_MARKER=su.marker_path(state, "1.1.0")),
-                        capture_output=True, timeout=60)
+    r3 = subprocess.run(argv3, capture_output=True, timeout=60)
     ver3 = open(os.path.join(root, "Contents", "version.txt")).read()
     ck("超时后退出码非 0", r3.returncode != 0)
     ck("超时后原目录原封不动", ver3 == "KEEP", f"version.txt={ver3}")
@@ -242,6 +269,29 @@ def main() -> int:
     stubborn.kill()
     stubborn.wait()
     su.WAIT_EXIT_SEC = 8
+
+    # ── 4.5 救数据：旧脚本（≤1.2.12）没搬，数据躺在床上级备份里 ───
+    print("\n【4.5】启动救数据：adopt_legacy_data 从 .cogcraft-old 备份搬回数据")
+    shutil.rmtree(root)
+    fake_unit(apps, "cogcraft.app", "NEW2", writes_marker=False)   # 新版：空的 Frameworks/data
+    old_app_in_bak = os.path.join(apps, ".cogcraft-old", "cogcraft.app")
+    fake_unit(os.path.join(apps, ".cogcraft-old"), "cogcraft.app", "OLD3", False)
+    write_data(old_app_in_bak, "Contents/Frameworks/data", "client/assets/a.bin", "资源数据")
+    got = su.adopt_legacy_data(root=root, data_dir=os.path.join(root, rel_fw))
+    ck("从备份里救回了数据", bool(got) and ".cogcraft-old" in got, got)
+    ck("数据已经在新版的数据目录里",
+       os.path.exists(os.path.join(root, rel_fw, "client", "assets", "a.bin")))
+    # 已有数据时不覆盖
+    write_data(root, rel_fw, "settings.json", '{"who":"新版自己的"}')
+    write_data(old_app_in_bak, "Contents/Frameworks/data", "settings.json", '{"who":"备份里的"}')
+    got2 = su.adopt_legacy_data(root=root, data_dir=os.path.join(root, rel_fw))
+    ck("当前数据目录非空时不动它", got2 == "")
+    ck("现有数据没被覆盖", "新版自己的" in open(os.path.join(root, rel_fw, "settings.json"),
+                                              encoding="utf-8").read())
+    su.cleanup_leftovers(root)
+    ck("随后清理备份不影响已救回的数据",
+       not os.path.exists(su.backup_path(root))
+       and os.path.exists(os.path.join(root, rel_fw, "settings.json")))
 
     # ── 5. preflight ──────────────────────────────────────────
     print("\n【5】安装前可行性检查")
@@ -317,19 +367,16 @@ def main() -> int:
 
     # (b) 真跑一次成功升级，资源目录同样一个字节都不许碰
     shutil.rmtree(root)
-    fake_unit(apps, "cogcraft.app", "OLD3", writes_marker=False)
+    fake_unit(apps, "cogcraft.app", "OLD4", writes_marker=False)
+    # 数据挂在 app 内真实位置，并把资源目录也一起挂上去验证搬家后 mtime 不变
     su.unpack(zgood, root)
     old_proc3 = subprocess.Popen(["sleep", "30"])
-    marker3 = su.marker_path(state, "1.2.3")
     _s3, argv3b = su.build_script(root, state, "1.2.3", pid=old_proc3.pid)
-    out3b = open(os.path.join(work, "p3b.out"), "w")
-    runner3b = subprocess.Popen(argv3b, env=dict(os.environ, FAKE_MARKER=marker3),
-                                stdout=out3b, stderr=subprocess.STDOUT)
+    runner3b = subprocess.Popen(argv3b, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     time.sleep(1.0)
     old_proc3.kill()
     old_proc3.wait()
-    runner3b.wait(timeout=60)
-    out3b.close()
+    runner3b.wait(timeout=40)
 
     ver7 = open(os.path.join(root, "Contents", "version.txt")).read()
     ck("自更新确实换成了新版", ver7 == "NEW", f"version.txt={ver7}")

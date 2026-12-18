@@ -112,9 +112,20 @@ def preflight() -> dict:
     staged = staging_path(root)
     out["staged"] = staged
     out["backup"] = backup_path(root)
-    # 同卷检查：跨卷 mv 不是原子操作，中途断电会两边都不完整
+    # 同卷检查：跨卷 mv 不是原子操作，中途断电会两边都不完整。
+    # ⚠️ staging 的父目录（.cogcraft-update）在检查这一刻还不存在 —— 启动时
+    # cleanup_leftovers() 会把它删掉，解包时才新建。这里不能直接 stat 它，否则必抛
+    # OSError →「检查磁盘时出错」→ 1.0.8~1.2.11 的所有机器自动更新全都被这里拦住，
+    # 界面只能退到浏览器手动下包（2026-12-18 用户点升级看到 403 的根因）。
+    # 用最近的「已存在」祖先来探测盘符。
+    probe = os.path.dirname(staged)
+    while probe and not os.path.exists(probe):
+        nxt = os.path.dirname(probe)
+        if nxt == probe:
+            break
+        probe = nxt
     try:
-        if os.stat(parent).st_dev != os.stat(os.path.dirname(staged)).st_dev:
+        if os.stat(parent).st_dev != os.stat(probe).st_dev:
             out["reason"] = "临时目录与启动器不在同一磁盘，拒绝自动更新（请手动下载）"
             return out
     except OSError as e:

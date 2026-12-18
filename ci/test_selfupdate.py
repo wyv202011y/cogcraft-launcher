@@ -262,6 +262,13 @@ def main() -> int:
     os.chmod(ro, 0o755)
     su.install_root = lambda: root
 
+    # 真机启动时 cleanup_leftovers() 已经把 .cogcraft-update 删干净了：preflight 必须
+    # 在「staging 父目录还没建」时也放行（否则永远「检查磁盘时出错」，自动更新全废）
+    shutil.rmtree(os.path.dirname(su.staging_path(root)), ignore_errors=True)
+    pf3 = su.preflight()
+    ck("可写目录、staging 父目录尚未创建时 → 允许自动更新", pf3["ok"], pf3["reason"][:70])
+    ck("放行时仍给出 staged/backup 路径", bool(pf3["staged"]) and bool(pf3["backup"]))
+
     # ── 6. 启动时清残局 ────────────────────────────────────────
     print("\n【6】启动时清理上一轮的残留")
     os.makedirs(os.path.dirname(su.staging_path(root)), exist_ok=True)

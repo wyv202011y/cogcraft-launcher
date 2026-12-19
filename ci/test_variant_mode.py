@@ -127,6 +127,31 @@ a = make({"mode": "test", "variant": "test-full", "tier": "admin"})
 check("老 settings 里存着 test-full 也能取回系列", a.variant_family() == "full")
 check("解析仍是 test-full", a.resolve_variant_id() == "test-full")
 
+# ── 7. 真正装的那一层：Pipeline 必须带档位拿 test-*，否则静默回退 full ──
+# 2026-12-19 真机事故：测试服客户端一直装的是主服模组（tacz 1.1.8 vs 服务端 1.2.0），
+# 握手 incompatible。根因是 Pipeline.__init__ 调 pick_variant(mf, variant_id) 没传 tier，
+# visible_variants(m, None) 按 normal 过滤 → test-* 是 beta 被滤掉 → 回退 vars_[0]=full。
+print("7) Pipeline 带档位才拿得到 test-*（缺 tier 会静默回退 full）")
+import pipeline as pipe_mod  # noqa: E402
+
+MF_REAL = copy.deepcopy(MF_FULL)
+MF_REAL["variants"] = [
+    {"id": "full", "access": "public", "files": []},
+    {"id": "simple", "access": "public", "files": []},
+    {"id": "test-full", "access": "beta", "files": []},
+    {"id": "test-simple", "access": "beta", "files": []},
+]
+p_bad = pipe_mod.Pipeline(TMP, MF_REAL, "test-full", "/bin/true")
+check("不传 tier → 静默回退 full（就是这次的事故）", p_bad.variant["id"] == "full", p_bad.variant["id"])
+p_ok = pipe_mod.Pipeline(TMP, MF_REAL, "test-full", "/bin/true", tier="beta")
+check("传 tier=beta → 真拿到 test-full", p_ok.variant["id"] == "test-full", p_ok.variant["id"])
+p_ok2 = pipe_mod.Pipeline(TMP, MF_REAL, "test-simple", "/bin/true", tier="admin")
+check("admin 也能拿到 test-simple", p_ok2.variant["id"] == "test-simple", p_ok2.variant["id"])
+# Api 的三处调用点（state/check_updates/launch 的 extra_mods+missing_mods）口径一致
+a = make({"mode": "test", "variant": "full", "tier": "beta"})
+check("state 口径：pick_variant(resolve, tier) = test-full",
+      L.manifest_mod.pick_variant(a.manifest, a.resolve_variant_id(), a.tier())["id"] == "test-full")
+
 print()
 if fails:
     print("失败 %d 项：%s" % (len(fails), " / ".join(fails)))

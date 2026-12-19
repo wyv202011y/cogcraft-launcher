@@ -166,10 +166,13 @@ def _download(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
 
 class Pipeline:
     def __init__(self, game_dir: str, mf: dict, variant_id: str | None,
-                 java_exe: str, progress=None, log=None):
+                 java_exe: str, progress=None, log=None, tier: str | None = None):
         self.game_dir = game_dir
         self.mf = mf
-        self.variant = manifest_mod.pick_variant(mf, variant_id)
+        # tier 必须传：test-* 变体的 access=beta，不传档位会被 visible_variants 滤掉，
+        # pick_variant 就静默回退成清单里的第一个（= full 主服那套）——
+        # 结果测试模式装的是主服模组，进测试服握手 incompatible 秒退。
+        self.variant = manifest_mod.pick_variant(mf, variant_id, tier)
         self.java_exe = java_exe
         self.progress = progress or (lambda *a, **k: None)
         # 日志回调：冻结包没有控制台，装不上时全靠 launcher.log 排障

@@ -43,7 +43,7 @@ import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.13"
+VERSION = "1.2.14"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -864,7 +864,7 @@ class Api:
             if mf:
                 # 和真正安装时同一套口径：目录、清单、变体都按当前模式取，
                 # 否则测试模式这边报的是主服那套的数字，玩家看了只会更迷。
-                v = manifest_mod.pick_variant(mf, self.resolve_variant_id(mf=mf))
+                v = manifest_mod.pick_variant(mf, self.resolve_variant_id(mf=mf), self.tier())
                 plan = manifest_mod.plan_sync(v, self.game_dir(),
                                               cache=self._filecache)
                 res["files"] = {
@@ -1686,6 +1686,7 @@ class Api:
                     "progress", {"step": step, "pct": pct, "text": msg,
                                  "label": pipeline_mod.STEP_LABELS.get(step, step)}),
                 log=lambda m: self._log(str(m)),
+                tier=self.tier(),
             )
             self.pipeline = pipe
             report = pipe.ensure_all()
@@ -1783,7 +1784,7 @@ class Api:
         # 并在界面上说一句，然后照常启动；清单要求的模组缺了就拦下，让先「开始准备」。
         try:
             _v = manifest_mod.pick_variant(
-                mf_now, self.resolve_variant_id(mf=mf_now))
+                mf_now, self.resolve_variant_id(mf=mf_now), self.tier())
             junk = manifest_mod.extra_mods(_v, gd_launch)
         except Exception as e:
             junk = []
@@ -1799,7 +1800,7 @@ class Api:
                             f"整合包自带所需功能，不需要自己加"})
         try:
             _v = manifest_mod.pick_variant(
-                mf_now, self.resolve_variant_id(mf=mf_now))
+                mf_now, self.resolve_variant_id(mf=mf_now), self.tier())
             need = manifest_mod.missing_mods(_v, gd_launch)
         except Exception:
             need = []

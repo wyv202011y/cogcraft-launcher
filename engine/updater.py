@@ -171,8 +171,12 @@ def download_pkg(pkg: dict, dest_dir: str, progress=None) -> str:
     玩家把日志发过来就知道是「所有源都不通」还是「包本身对不上」。
 
     校验失败立刻删半成品：绝不把没验过的包留给安装环节。
+
+    进度：on_chunk 必须接上。之前只报 0.0（开始）和 0.9（校验），60 MB
+    下载全程界面停在「↓ 0%」—— 玩家以为卡死就关掉（1.2.14 真机反馈）。
     """
     import net
+    import time
     urls = [u for u in (pkg.get("urls") or []) if u] or ([pkg.get("url")] if pkg.get("url") else [])
     if not urls:
         raise ValueError("更新包没有下载地址")
@@ -187,19 +191,45 @@ def download_pkg(pkg: dict, dest_dir: str, progress=None) -> str:
         if os.path.exists(dest):
             os.remove(dest)
         tag = f"[{i}/{len(urls)}] {url.split('//', 1)[-1][:60]}"
+        got = [0]
+        t0 = time.time()
+        last = [0.0, 0.0]        # 上次回报的时间、上次回报的进度
+
+        def on_chunk(n):
+            got[0] += n
+            if not progress or not want_size:
+                return
+            now = time.time()
+            frac = min(1.0, got[0] / want_size)
+            # 限频：0.4 秒一次，或者进度涨了 1% 也报一次 —— 快的链路 1 秒下完，
+            # 只按时间限频会一个中间值都报不出来，界面还是从 0% 直接跳到校验。
+            if now - last[0] < 0.4 and (frac - last[1]) < 0.01:
+                return
+            last[0] = now
+            last[1] = frac
+            el = max(0.1, now - t0)
+            rate = got[0] / el
+            progress(frac * 0.85,
+                     f"下载更新包 {got[0] / 1048576:.1f}/{want_size / 1048576:.1f} MB"
+                     f" · {rate / 1048576:.1f} MB/s")
+
         try:
             if progress:
                 progress(0.0, f"开始下载更新包…{tag}" if len(urls) > 1 else "开始下载更新包…")
-            net.download_to(url, dest, timeout=300.0, retries=2)
+            # expect_size 必传：才有 .part 断点续传（断在 40/60 MB 时从 40 MB 接着要）。
+            # timeout 是单次读的超时：300 秒太长 —— 代理半死不活时界面要干等 5 分钟
+            # 才换下一个源，看着就像「卡在 0% 不动」。60 秒足够正常的慢链路。
+            net.download_to(url, dest, timeout=60.0, retries=2,
+                            on_chunk=on_chunk, expect_size=(want_size or None))
             size = os.path.getsize(dest)
             if want_size and size != want_size:
                 raise ValueError(f"大小不符：期望 {want_size} 实际 {size}")
             if want_sha:
                 if progress:
                     progress(0.9, "校验更新包…")
-                got = sha256_of_file(dest)
-                if got != want_sha:
-                    raise ValueError(f"校验失败：期望 {want_sha[:12]}… 实际 {got[:12]}…")
+                got_sha = sha256_of_file(dest)
+                if got_sha != want_sha:
+                    raise ValueError(f"校验失败：期望 {want_sha[:12]}… 实际 {got_sha[:12]}…")
         except Exception as e:
             fails.append(f"{tag} → {e}")
             if os.path.exists(dest):

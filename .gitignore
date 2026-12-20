@@ -25,3 +25,20 @@ ui/index.html.bak_before_*
 
 # 本地备份文件（改代码前留的底），不入库
 *.bak-*
+
+# ===== 多人协作前置：密钥与敏感数据（2026-12-21 补，与其余四仓一致）=====
+.env
+.env.*
+*.env
+!.env.example
+*secret*.php
+*.pem
+*.p12
+*.key
+api.key
+# 备份副本必须按目录忽略，按文件路径写的规则会漏掉 backup/ 下的同名文件
+_hek2_db_backup/
+*_db_backup/
+
+# 本地备份目录（回滚用，不进仓）
+.bak-*/

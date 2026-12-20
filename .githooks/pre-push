@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# 阻止直接推 main/master。
+# 免费版 Gitee/GitHub 私有仓都没有保护分支，这是最后一道闸。
+# 仓库所有者确认后可以绕过：ALLOW_MAIN=1 git push
+set -uo pipefail
+
+ALLOW="${ALLOW_MAIN:-0}"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    case "$remote_ref" in
+        refs/heads/main|refs/heads/master)
+            if [ "$ALLOW" != "1" ]; then
+                br="${remote_ref#refs/heads/}"
+                echo ""
+                echo "🚫 拒绝直接推送到 $br"
+                echo "   请推自己的分支再提 PR："
+                echo "     git push origin feat/你的改动"
+                echo "   所有者确认后可用：ALLOW_MAIN=1 git push"
+                echo ""
+                exit 1
+            fi
+            ;;
+    esac
+done
+
+exit 0

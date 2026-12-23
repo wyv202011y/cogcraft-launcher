@@ -14,10 +14,40 @@
 """
 from __future__ import annotations
 import hashlib
+import hmac
 import json
 import os
 import re
 import time
+
+# ─────────────── 崩溃报告加密标识头（简单鉴别） ───────────────
+# 用途：官网工单系统识别到这个头才允许上传崩溃报告（避免玩家随便传东西上来）。
+# 只是「能简单鉴别是我们客户端产出的」，**不是安全边界**（KEY 打进客户端，可被提取）；
+# 真正的防线在服务端：限流 / 体积上限 / 签名去重 / 只写不读。
+CRASH_SIGN_KEY = b"cogcraft-crash-v1:8f3c1a7e5b2d49f0a6c8e1d3b5f7a9c2"
+CRASH_SIGN_PREFIX = "COGCRAFT-CRASH-V1"
+
+
+def sign_payload(text: str) -> str:
+    """HMAC-SHA256(payload) 取前 32 位 hex —— 崩溃报告/上传请求的加密标识。"""
+    return hmac.new(CRASH_SIGN_KEY, (text or "").encode("utf-8", "replace"),
+                    hashlib.sha256).hexdigest()[:32]
+
+
+def sign_header(text: str) -> str:
+    """导出文件首行：COGCRAFT-CRASH-V1 <hmac>。"""
+    return f"{CRASH_SIGN_PREFIX} {sign_payload(text)}"
+
+
+def verify_signed_export(text: str) -> bool:
+    """校验一份导出崩溃日志的首行标识（供测试 / 服务端参考实现）。"""
+    if not text:
+        return False
+    head, _, body = text.partition("\n")
+    if not head.startswith(CRASH_SIGN_PREFIX + " "):
+        return False
+    got = head.split(" ", 1)[1].strip()
+    return hmac.compare_digest(got, sign_payload(body))
 
 # 崩溃类型判定：顺序有意义，先判最具体的
 KIND_PATTERNS = [
@@ -35,6 +65,16 @@ KIND_PATTERNS = [
     ("modconflict",[r"Missing or unsupported mandatory dependencies",
                     r"ModResolutionException", r"Duplicate mods",
                     r"Incompatible mod set"]),
+    # 模组加载失败（不是依赖冲突，是加载阶段直接抛异常）
+    ("modload",    [r"ModLoadingException", r"LoadingFailedException",
+                    r"Failed to create mod instance", r"Error during mod loading",
+                    r"Mod loading failed", r"Not a valid mod file",
+                    r"Invalid mod file", r"Mod file .* is corrupt",
+                    r"Failed to load mod"]),
+    # 内存问题导致的意外退出（不是 Java 堆 OOM 的几种形态）
+    ("mem",        [r"Failed to allocate memory", r"Out of native memory",
+                    r"OS::commit_memory", r"Insufficient system resources",
+                    r"paging file is too small", r"Not enough memory"]),
     ("worldcorrupt",[r"Chunk file at .* is in the wrong location",
                      r"Region file.*corrupt", r"java\.util\.zip\.ZipException"]),
     ("jvm",        [r"UnsupportedClassVersionError", r"Error: Could not find or load main class",
@@ -338,10 +378,14 @@ def collect_export(game_dir: str, state: dict, launcher_ver: str, code: int | No
     if launcher_text.strip():
         lines += ["", "──────── 启动器日志（launcher.log 末尾）────────", launcher_text]
 
-    text = "\n".join(lines) + "\n"
+    body = "\n".join(lines) + "\n"
+    # 加密标识头：首行 COGCRAFT-CRASH-V1 <hmac>，hmac 对「标识行之后的正文」计算。
+    # 官网工单系统识别到这个头才允许上传；后台下载到的报告也靠它鉴别来自客户端。
+    text = sign_header(body) + "\n" + body
     return {
         "name": "cogcraft-crash-%s.txt" % time.strftime("%Y%m%d-%H%M%S"),
         "text": text,
+        "sig": sign_payload(body),
         "kind": kind,
         "reason": reason,
         "path": crash_path,
@@ -365,6 +409,9 @@ def upload(report: dict, endpoint: str, timeout: float = 15.0) -> dict:
     req = urllib.request.Request(endpoint, data=payload, method="POST")
     req.add_header("Content-Type", "application/json; charset=utf-8")
     req.add_header("User-Agent", "cogcraft-launcher/" + report["launcher_ver"])
+    # 加密标识头：HMAC 覆盖整个请求体；服务端校验通过才收（简单鉴别，非安全边界）
+    req.add_header("X-CogCraft-Crash-Sig", sign_payload(payload.decode("utf-8")))
+    req.add_header("X-CogCraft-Crash-Ver", "1")
     try:
         try:
             import net as _n

@@ -279,6 +279,52 @@ def validate(base: str, access_token: str, client_token: str = "") -> bool:
     return status == 204
 
 
+def check_ban(base: str, access_token: str, client_token: str = "") -> dict:
+    """问服务端：这个账号当前是否被封禁（客户端每分钟检查用）。
+
+    返回三种之一：
+      · {"banned": False}                      —— 204，没封
+      · {"banned": True, "body": {...}}        —— 403 COGCRAFT_BANNED，封禁体带
+                                                  reason / until / level / kind / operator
+      · {"banned": None, "error": "..."}       —— 网络错误 / 5xx / 令牌失效等
+        绝不能被当成"封禁"（宁可漏查一次，不能把没被封的玩家误杀/误删资源）。
+    """
+    try:
+        status, body = _post(f"{base}/validate",
+                             {"accessToken": access_token, "clientToken": client_token})
+    except AuthError as e:
+        return {"banned": None, "error": e.message}
+    if status == 204:
+        return {"banned": False}
+    payload = body if isinstance(body, dict) else {}
+    if status == 403 and (payload.get("error") == "COGCRAFT_BANNED"
+                          or payload.get("banned")):
+        return {"banned": True, "body": payload}
+    msg = payload.get("errorMessage") or payload.get("error") or f"HTTP {status}"
+    return {"banned": None, "status": status, "error": str(msg)}
+
+
+def delete_account(base: str, access_token: str, client_token: str = "") -> dict:
+    """申请注销账号（POST /account/delete，需求 20261223 一.2）。
+
+    规则在服务端执行：正常 7 天冷静期；正处于封禁期时 30 天 + 该 QQ 号永久禁止
+    再次注册并绑定。服务端没上这个接口时返回 {ok: False, error}，不静默失败。
+    """
+    try:
+        status, body = _post(f"{base}/account/delete",
+                             {"accessToken": access_token, "clientToken": client_token})
+    except AuthError as e:
+        return {"ok": False, "error": e.message}
+    if status == 200 and isinstance(body, dict):
+        return {**body, "ok": bool(body.get("ok", True))}
+    msg = ""
+    if isinstance(body, dict):
+        msg = str(body.get("errorMessage") or body.get("error") or "")
+    if status == 404:
+        msg = "注销功能暂未开放（服务端接口未上线）"
+    return {"ok": False, "error": msg or f"注销失败（HTTP {status}）", "status": status}
+
+
 def refresh(base: str, access_token: str, client_token: str = "") -> dict | None:
     """刷新 token。旧 token 会在服务端立即失效，所以失败就是真失败。"""
     status, body = _post(f"{base}/refresh",

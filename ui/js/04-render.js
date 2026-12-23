@@ -215,6 +215,42 @@ function render(st){
     : '<span class="err">未找到 Java，无法启动</span>';
 
   $('jvmArgs').textContent = (mem.jvm_args || []).join(' ') || '—';
+
+  // 封禁状态（需求 20261223 一.1）：放在最后，覆盖上面的按钮/文字态
+  if (typeof renderBan === 'function') renderBan(st.ban || null, st.ban_expired || null);
+  // JVM 自动调优模式（探测硬件选出来的模式）——给设置面板/诊断一行说明
+  const jm = document.getElementById('jvmMode');
+  if (jm) jm.textContent = mem.mode_reason ? (mem.mode_label + ' · ' + mem.mode_reason) : '—';
+}
+
+// 封禁：复用现有整屏阻断层 showBanGate（08-wizard.js）——不另起一套 UI。
+// 有生效标记 → 主按钮置灰禁止启动 + 整屏处罚说明（同一 ban_id 只弹一次，不反复盖）。
+let _banExpiredShown = false;
+let _banGateFor = null;
+function renderBan(ban, expired){
+  if (ban){
+    $('btnMain').disabled = true;
+    $('btnMain').textContent = '账号已被封禁';
+    $('pText').textContent = '账号处于封禁期，无法进入游戏';
+    $('pill').className = 'pill err';
+    $('pill').textContent = '⛔ 已封禁';
+    $('tbState').textContent = '已封禁';
+    const key = ban.ban_id || 'x';
+    if (typeof showBanGate === 'function' && _banGateFor !== key){
+      _banGateFor = key;
+      showBanGate({
+        error: ban.message || '您已被封禁，封禁期内无法进入游戏。',
+        reason: ban.reason, level: ban.level, until: ban.until || null,
+        wiped: ban.wiped
+      });
+    }
+    return;
+  }
+  _banGateFor = null;
+  if (expired && !_banExpiredShown){
+    _banExpiredShown = true;
+    toast('封禁已到期：请点「开始准备」重新下载游戏资源');
+  }
 }
 
 function fmtBytes(n){

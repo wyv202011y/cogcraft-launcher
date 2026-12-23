@@ -53,7 +53,7 @@ public class Bench {
     static void buildLive(){ for (int i = 0; i < live.length; i++) live[i] = new long[1 << 22]; }
 
     static long GC_TOTAL_CNT = -1;
-    static double GC_PCT = -1, STALL_MS = -1;
+    static double GC_PCT = -1, STALL_MS = -1, LOW1_MS = -1;
     static double allocOnce(long dur){
         long gc0 = 0, cn0 = 0;
         for (GarbageCollectorMXBean b : ManagementFactory.getGarbageCollectorMXBeans()) {
@@ -61,6 +61,8 @@ public class Bench {
             if (b.getCollectionCount() > 0) cn0 += b.getCollectionCount();
         }
         long end = now() + dur, n = 0, worst = 0; double sink = 0;
+        // 每批（2500 个对象）的耗时都记下来 → 算 1% low（最慢 1% 批次）
+        long[] batches = new long[16384]; int nb = 0;
         while (true) {
             long b0 = now();
             for (int i = 0; i < buf.length; i++) {
@@ -69,6 +71,7 @@ public class Bench {
             }
             long d = now() - b0;
             if (d > worst) worst = d;
+            if (nb < batches.length) batches[nb++] = d;
             n += buf.length;
             if (now() >= end) break;
         }
@@ -80,6 +83,16 @@ public class Bench {
         GC_PCT     = (gcSum - gc0) * 1e6 / dur * 100.0;
         GC_TOTAL_CNT = cnSum - cn0;
         STALL_MS   = worst / 1e6;                // 单批（2500 个对象）最长耗时 ≈ 玩家感知的「卡一下」
+        // 1% low：把批次耗时从慢到快排，取最慢 1% 那几批的平均耗时当「1% low 帧时间」
+        // （和游戏里的 1% low FPS 同口径：最慢 1% 帧的平均值，不是单看最慢那一帧）
+        if (nb > 0) {
+            long[] s = java.util.Arrays.copyOf(batches, nb);
+            java.util.Arrays.sort(s);
+            int k = Math.max(1, (int) Math.ceil(nb * 0.01));
+            long sum = 0;
+            for (int i = nb - k; i < nb; i++) sum += s[i];
+            LOW1_MS = (sum / (double) k) / 1e6;
+        }
         return n / (dur / 1e9) / 1e6;            // 百万个对象/秒
     }
     static Object[] buf = new Object[2500];
@@ -104,24 +117,31 @@ public class Bench {
         long t1 = now();
         double intBest = 0, chaseBest = 1e9, allocBest = 0, copyBest = 0;
         double gcBest = -1, stallWorst = 0; long cntSum = 0;
+        double[] low1s = new double[N];
         for (int i = 0; i < N; i++) {
             intBest   = Math.max(intBest,  intWork(ROUND) / (ROUND / 1e9) / 1e6);
             chaseBest = Math.min(chaseBest, chaseOnce(ROUND));
             allocBest = Math.max(allocBest, allocOnce(ROUND));
             if (GC_PCT > gcBest) gcBest = GC_PCT;
             if (STALL_MS > stallWorst) stallWorst = STALL_MS;
+            low1s[i] = LOW1_MS;
             cntSum += GC_TOTAL_CNT;
             copyBest  = Math.max(copyBest,  copyOnce(ROUND));
         }
+        // 1% low 的批次耗时取 3 轮中位数，避免单轮偶发尖刺把指标带偏
+        Arrays.sort(low1s);
+        double low1Med = low1s[N / 2];
         Runtime rt = Runtime.getRuntime();
         System.out.println(String.format(Locale.ROOT,
             "{\"jvm\":\"%s\",\"cores\":%d,\"heap_mb\":%d," +
             "\"int_mops\":%.1f,\"chase_ns\":%.1f,\"alloc_mps\":%.1f," +
             "\"gc_pct\":%.2f,\"gc_cnt\":%d,\"stall_ms\":%.2f,\"copy_gbs\":%.1f," +
+            "\"low1_ms\":%.2f,\"low1_fps\":%.1f," +
             "\"bench_ms\":%d}",
             System.getProperty("java.version"), rt.availableProcessors(),
             rt.maxMemory() / 1048576,
             intBest, chaseBest, allocBest, gcBest, cntSum, stallWorst, copyBest,
+            low1Med, low1Med > 0 ? 1000.0 / low1Med : 0.0,
             (now() - t1) / 1_000_000));
     }
 }

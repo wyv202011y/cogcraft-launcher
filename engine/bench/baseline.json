@@ -1,12 +1,14 @@
 {
  "machine": "dev-i7-12700K",
- "note": "5 次实测取中位数，JDK21 + G1 + 堆512MB。改机器需重跑并更新此文件。",
+ "note": "5 次实测取中位数，JDK21 + G1 + 堆512MB。改机器需重跑并更新此文件。low1_ms/low1_fps（最慢 1% 批次平均耗时）2026-12-23 用 JDK25 在基准机实测 3 次均为 0.07ms。",
  "jvm_flags": "-Xms512m -Xmx512m -XX:+UseG1GC -XX:-UsePerfData",
  "metrics": {
   "int_mops": 1097.8,
   "chase_ns": 81.4,
   "gc_pct": 2.67,
   "stall_ms": 1.16,
-  "copy_gbs": 26.1
+  "copy_gbs": 26.1,
+  "low1_ms": 0.07,
+  "low1_fps": 14285.7
  }
 }

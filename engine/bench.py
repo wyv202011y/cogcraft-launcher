@@ -25,6 +25,10 @@ WEIGHTS = {"int": 0.40, "mem": 0.30, "gc": 0.20, "copy": 0.10}
 # 分档阈值（相对基准机的倍率）。⚠ 暂定值，等 1~2 台低端实机样本后校准。
 THRESHOLD_FULL = 0.45
 
+# 1% low 提醒阈值：最慢 1% 批次的平均耗时达到基准机的 2 倍（ratio ≤ 0.5）→ 提醒，
+# 并在下一次启动时尝试提高游戏进程优先级（仅 Windows 端）。
+LOW1_LOW_RATIO = 0.5
+
 JVM_FLAGS = ["-Xms512m", "-Xmx512m", "-XX:+UseG1GC", "-XX:-UsePerfData"]
 
 
@@ -116,6 +120,12 @@ def score(m: dict, base: dict | None = None) -> dict:
     # 停顿单独判：超过基准机 2 倍就额外扣分（玩家感觉最明显的是这个）
     stall_pen = min(1.0, b.get("stall_ms", 1.0) / max(m.get("stall_ms", 1.0), 0.05))
 
+    # 1% low：最慢 1% 批次的平均耗时（单位 ms，越小越好）。老缓存没有这个字段 → None
+    low1_ratio = None
+    if b.get("low1_ms") and m.get("low1_ms"):
+        low1_ratio = b["low1_ms"] / m["low1_ms"]
+    low1_low = bool(low1_ratio is not None and low1_ratio <= LOW1_LOW_RATIO)
+
     import math
     logsum = sum(WEIGHTS[k] * math.log(max(v, 1e-6)) for k, v in ratios.items())
     total = math.exp(logsum) * (0.85 + 0.15 * stall_pen)
@@ -123,6 +133,8 @@ def score(m: dict, base: dict | None = None) -> dict:
     return {
         "ratios": {k: round(v, 3) for k, v in ratios.items()},
         "stall_penalty": round(stall_pen, 3),
+        "low1_ratio": round(low1_ratio, 3) if low1_ratio is not None else None,
+        "low1_low": low1_low,
         "score": round(total, 3),
         "threshold_full": THRESHOLD_FULL,
         "verdict": "full" if total >= THRESHOLD_FULL else "simple",

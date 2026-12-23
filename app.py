@@ -37,13 +37,14 @@ import selfupdate as selfupdate_mod
 import shutdown as shutdown_mod
 import auth as auth_mod  # noqa: E402  # noqa: E402
 import banwipe as banwipe_mod  # noqa: E402
+import banstate as banstate_mod  # noqa: E402
 import crash as crash_mod  # noqa: E402
 import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，见该文件顶部
 
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.15"
+VERSION = "1.2.16"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -384,6 +385,11 @@ class Api:
         shutdown_mod.set_logger(self._log)
         shutdown_mod.add_hook(self._abort)
         self._log("[quit] 退出通道就绪：窗口关闭 / Cmd+Q / 注销关机 / kill 都会先停手再退")
+        # 封禁状态每分钟检查一次（需求 20261223 一.1）；没登录/没 token 时自动跳过
+        try:
+            self._start_ban_watch()
+        except Exception as e:
+            self._log(f"[ban] 启动封禁检查线程失败: {e}")
 
     # ── 日志（用户机器上排障用；>512KB 自动轮转）──
     def _log(self, msg: str):
@@ -679,7 +685,8 @@ class Api:
         try:
             rec = jvm_mod.recommend(hw, family,
                                     self.settings.get("memory_mb"),
-                                    bool(self.settings.get("prefer_zgc")))
+                                    bool(self.settings.get("prefer_zgc")),
+                                    bench=bench)
         except Exception:
             rec = {}
 
@@ -714,9 +721,20 @@ class Api:
             self._log("[plan] %d 个文件校验读取失败，已按需重下：%s"
                       % (len(plan_errors), " ; ".join(plan_errors[:8])))
 
+        ban_info = self.ban_info()
+        ban_expired = None
+        if not ban_info:
+            try:
+                ban_expired = banstate_mod.take_expired(appdata_dir())
+            except Exception:
+                ban_expired = None
+
         return {
             "hardware": self.hw,
             "hardware_text": self._describe_safe(hw),
+            # 封禁：生效中的标记（界面置灰主按钮+展示处罚信息）；到期刚解除的标记（提示重新准备资源）
+            "ban": ban_info,
+            "ban_expired": ban_expired,
             "variants": variants,
             "variant": variant_id,
             "variant_family": family,
@@ -798,6 +816,30 @@ class Api:
             save_settings(self.settings)
         except Exception as e:
             self._log(f"[count] 启动次数没记上（不影响游戏）: {e}")
+
+    def _boost_windows_priority(self, pid: int) -> bool:
+        """把游戏进程调到 HIGH_PRIORITY_CLASS（仅 Windows）。
+
+        1% low 过低时由 1% low 提醒触发，只在「下一次启动」尝试一次：
+        默认不加（HIGH 需要权限，且对大多数机器 1% low 帮助有限）。
+        """
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+            PROCESS_SET_INFORMATION = 0x0200
+            HIGH_PRIORITY_CLASS = 0x00000080
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(PROCESS_SET_INFORMATION, False, int(pid))
+            if not h:
+                return False
+            try:
+                return bool(k32.SetPriorityClass(h, HIGH_PRIORITY_CLASS))
+            finally:
+                k32.CloseHandle(h)
+        except Exception as e:
+            self._log(f"[launch] 提高进程优先级失败：{e}")
+            return False
 
     def _describe_safe(self, hw: dict) -> str:
         """硬件摘要绝不允许抛异常 —— 它崩了整个 bootstrap 就跟着崩。
@@ -1084,10 +1126,20 @@ class Api:
             res = {"ok": False, "error": str(e)}
         if res.get("ok"):
             self.settings["bench"] = res
+            # 1% low 过低 → 下次启动尝试提高游戏进程优先级（仅 Windows 端能做到）
+            if res.get("low1_low") and sys.platform == "win32":
+                self.settings["boost_priority_next"] = True
             try:
                 save_settings(self.settings)
             except Exception:
                 pass
+            if res.get("low1_low"):
+                raw_obj = res.get("raw")
+                raw: dict = raw_obj if isinstance(raw_obj, dict) else {}
+                msg = ("1% low 偏低（最慢 1%% 帧 %.3fms）" % float(raw.get("low1_ms") or 0))
+                if sys.platform == "win32":
+                    msg += "，下次启动会尝试提高游戏进程优先级"
+                self.emit("notice", {"text": msg})
         self.emit("bench", res)
 
     def copy_text(self, text: str) -> dict:
@@ -1166,6 +1218,128 @@ class Api:
             return {"ok": False, "error": "系统没让启动器打开文件夹，手动进游戏目录找 " + key}
         return {"ok": True, "path": path, "label": allow[key]}
 
+    # ── 光影 / 材质包 / 本地存档 管理（需求 20261223 二.1）──
+    # 这三个目录也是封禁清理的白名单（见 banwipe）：绝不删。
+    _RES_LABELS = {"shaderpacks": "光影", "resourcepacks": "材质包", "saves": "本地存档"}
+
+    @staticmethod
+    def _path_size(path: str, cap: int = 64 * 1024 * 1024) -> int:
+        try:
+            if os.path.isfile(path):
+                return os.path.getsize(path)
+        except OSError:
+            return 0
+        total = 0
+        try:
+            for root, _dirs, names in os.walk(path):
+                for fn in names:
+                    try:
+                        total += os.path.getsize(os.path.join(root, fn))
+                    except OSError:
+                        pass
+                    if total >= cap:
+                        return total
+        except OSError:
+            pass
+        return total
+
+    def list_resources(self) -> dict:
+        """列出 光影 / 材质包 / 本地存档 三个目录的内容（给管理面板）。"""
+        groups = []
+        gd = self.game_dir()
+        for key, label in self._RES_LABELS.items():
+            d = os.path.join(gd, key)
+            items = []
+            try:
+                if os.path.isdir(d):
+                    for ent in os.scandir(d):
+                        if ent.name.startswith("."):
+                            continue
+                        try:
+                            is_dir = ent.is_dir(follow_symlinks=False)
+                            items.append({"name": ent.name, "is_dir": is_dir,
+                                          "size": self._path_size(ent.path),
+                                          "mtime": int(ent.stat().st_mtime)})
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+            groups.append({"id": key, "label": label, "path": d, "items": items})
+        return {"ok": True, "groups": groups}
+
+    def import_resource(self, kind: str) -> dict:
+        """弹文件/文件夹选择框，把选中的光影/材质包/存档加进对应目录。"""
+        import shutil
+        key = (kind or "").strip().lower()
+        if key not in self._RES_LABELS:
+            return {"ok": False, "error": "未知的资源类型"}
+        if not self.win:
+            return {"ok": False, "error": "窗口还没就绪"}
+        dest = os.path.join(self.game_dir(), key)
+        try:
+            os.makedirs(dest, exist_ok=True)
+        except OSError as e:
+            return {"ok": False, "error": f"建不了目录：{e}"}
+        try:
+            import webview
+            if key == "saves":
+                sel = self.win.create_file_dialog(webview.FOLDER_DIALOG, allow_multiple=False)
+            else:
+                sel = self.win.create_file_dialog(
+                    webview.OPEN_DIALOG, allow_multiple=True,
+                    file_types=("压缩包 (*.zip)", "所有文件 (*.*)"))
+        except Exception as e:
+            return {"ok": False, "error": f"文件选择框打不开：{e}"}
+        if not sel:
+            return {"ok": False, "cancelled": True}
+        if isinstance(sel, str):
+            sel = [sel]
+        added, skipped = [], []
+        for src in sel:
+            name = os.path.basename(str(src).rstrip("/\\"))
+            if not name or name.startswith("."):
+                continue
+            target = os.path.join(dest, name)
+            n = 1
+            while os.path.exists(target):
+                stem, ext = os.path.splitext(name)
+                target = os.path.join(dest, f"{stem} ({n}){ext}")
+                n += 1
+            try:
+                if os.path.isdir(src):
+                    shutil.copytree(src, target)
+                else:
+                    shutil.copy2(src, target)
+                added.append(os.path.basename(target))
+            except Exception as e:
+                skipped.append(f"{name}: {e}")
+        self._log(f"[res] 导入 {key}: 加 {len(added)} 个，跳过 {len(skipped)} 个")
+        return {"ok": True, "added": added, "skipped": skipped, "list": self.list_resources()}
+
+    def delete_resource(self, kind: str, name: str) -> dict:
+        """删掉 光影/材质包/存档 里的一个条目（只认单层文件名，禁止路径穿越）。"""
+        import shutil
+        key = (kind or "").strip().lower()
+        if key not in self._RES_LABELS:
+            return {"ok": False, "error": "未知的资源类型"}
+        nm = str(name or "")
+        if (not nm or nm in (".", "..") or "/" in nm or "\\" in nm
+                or nm != os.path.basename(nm)):
+            return {"ok": False, "error": "文件名不合法"}
+        target = os.path.join(self.game_dir(), key, nm)
+        if not os.path.lexists(target):
+            return {"ok": False, "error": "找不到这个文件"}
+        try:
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            else:
+                os.remove(target)
+        except OSError as e:
+            return {"ok": False, "error": f"删除失败：{e}"}
+        self._log(f"[res] 删除 {key}/{nm}")
+        return {"ok": True, "list": self.list_resources()}
+
     # ── 崩溃日志导出：游戏崩溃时把崩溃原因另存到玩家选的任意位置 ──
     def _build_crash_export(self, code: int | None = None, gd: str | None = None,
                             since: float | None = None) -> dict | None:
@@ -1177,9 +1351,12 @@ class Api:
             family = self.variant_family() or "full"
             variant_id = self.resolve_variant_id(family) or family
             try:
+                _cb = self.settings.get("bench")
+                _bench = _cb if self._bench_fresh(_cb) else None
                 rec = jvm_mod.recommend(self.hw, family,
                                         self.settings.get("memory_mb"),
-                                        bool(self.settings.get("prefer_zgc")))
+                                        bool(self.settings.get("prefer_zgc")),
+                                        bench=_bench)
             except Exception:
                 rec = {}
             try:
@@ -1380,24 +1557,123 @@ class Api:
             self._log(f"[device] 设备指纹采集失败: {e}")
             return {}
 
-    def _ban_triggered(self, e) -> dict:
-        """封禁兜底：按服务端指令清理本地资源，然后按原文案回给界面。"""
-        info = {"ok": False, "error": e.message, "banned": True}
-        body = getattr(e, "body", None) or {}
-        if body.get("reason"):
-            info["reason"] = body["reason"]
-        if body.get("until"):
-            info["until"] = body["until"]
+    def _kill_game_process(self) -> bool:
+        """结束正在运行的游戏进程（封禁响应里的「强制退出游戏」）。"""
+        p = self.proc
+        if p is None:
+            return False
         try:
-            gdir = self.settings.get("game_dir") or os.path.join(appdata_dir(), "client")
-            wipe = banwipe_mod.wipe(gdir)
-            info["wiped"] = wipe
-            self._log(f"[ban] 已清理本地资源: {wipe.get('files')} 个文件 / "
-                      f"{wipe.get('bytes', 0) / 1048576:.1f} MB ({','.join(wipe.get('targets') or [])})")
+            if p.poll() is not None:
+                return False
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+            self._log("[ban] 已强制结束游戏进程")
+            return True
+        except Exception as e:
+            self._log(f"[ban] 结束游戏进程失败: {e}")
+            return False
+
+    def _apply_ban(self, body: dict, message: str = "") -> dict:
+        """执行一次封禁响应：展示信息 → 杀游戏 → 删本地资源 → 写到期标记。
+
+        顺序按需求写死：先把处罚信息拿到手（返回给界面展示），再杀进程、删资源。
+        清理是幂等的（ban_id + 整目录删除），重复触发不会越权删到白名单。
+        """
+        appdata = appdata_dir()
+        player = ""
+        try:
+            rec = auth_mod.load(appdata) or {}
+            player = str(rec.get("player_name") or self.settings.get("player_name") or "")
+        except Exception:
+            pass
+        info = banstate_mod.normalize(body if isinstance(body, dict) else {}, player=player)
+        info["message"] = message or str((body or {}).get("errorMessage") or "")
+        # 1) 杀掉正在运行的游戏进程（玩家可能玩到一半被封）
+        info["killed"] = self._kill_game_process()
+        # 2) 删除本地游戏资源（只保留 shaderpacks / resourcepacks / saves —— 见 banwipe）
+        try:
+            wipe = banwipe_mod.wipe(self.game_dir())
         except Exception as ex:
             self._log(f"[ban] 清理本地资源失败: {ex}")
-        self._log(f"[ban] {e.message}")
+            wipe = {"files": 0, "bytes": 0, "targets": []}
+        info["wiped"] = wipe
+        # 3) 写封禁标记（存到期时间，不是永久布尔 → 临时封禁到期自动解除）
+        try:
+            banstate_mod.save(appdata, info)
+        except Exception as ex:
+            self._log(f"[ban] 写封禁标记失败: {ex}")
+        self._log(f"[ban] 已执行：原因={info.get('reason')!r} 等级={info.get('level') or '—'} "
+                  f"到期={banstate_mod.until_text(int(info.get('until') or 0))} "
+                  f"杀进程={'是' if info['killed'] else '否'} "
+                  f"清理={wipe.get('files')} 文件 / {(wipe.get('bytes') or 0) / 1048576:.1f} MB "
+                  f"({','.join(wipe.get('targets') or [])})")
         return info
+
+    def _ban_triggered(self, e) -> dict:
+        """封禁兜底：展示处罚信息 → 杀游戏 → 清本地资源 → 写到期标记。"""
+        body = getattr(e, "body", None)
+        info = self._apply_ban(body if isinstance(body, dict) else {},
+                               message=str(getattr(e, "message", "") or ""))
+        return {"ok": False, "error": info.get("message") or "您已被封禁。",
+                "banned": True, "ban": info}
+
+    def ban_info(self) -> dict | None:
+        """当前生效的封禁标记（无/已到期 → None）。"""
+        try:
+            return banstate_mod.load(appdata_dir())
+        except Exception:
+            return None
+
+    def _ban_error_text(self, info: dict) -> str:
+        """把封禁标记拼成给玩家看的处罚信息（原因 / 处罚等级 / 解封时间）。"""
+        parts = []
+        if info.get("reason"):
+            parts.append("原因：" + str(info["reason"]))
+        if info.get("level"):
+            parts.append("处罚等级：" + str(info["level"]))
+        u = int(info.get("until") or 0)
+        parts.append("解封时间：" + (banstate_mod.until_text(u) if u else "永久"))
+        return "账号处于封禁期，无法启动游戏（" + "；".join(parts) + "）"
+
+    def _start_ban_watch(self) -> None:
+        """每分钟检查一次封禁状态（需求 20261223 一.1）。"""
+        if getattr(self, "_ban_watch_thread", None) and self._ban_watch_thread.is_alive():
+            return
+        self._ban_watch_stop = threading.Event()
+
+        def _loop():
+            while not self._ban_watch_stop.wait(banstate_mod.POLL_INTERVAL):
+                try:
+                    self._ban_watch_tick()
+                except Exception as e:
+                    self._log(f"[ban] 定时检查异常: {e}")
+
+        self._ban_watch_thread = threading.Thread(target=_loop, daemon=True, name="ban-watch")
+        self._ban_watch_thread.start()
+
+    def _ban_watch_tick(self) -> None:
+        appdata = appdata_dir()
+        rec = auth_mod.load(appdata)
+        if not rec or not rec.get("access_token"):
+            return
+        base = rec.get("api") or self._auth_base()
+        res = auth_mod.check_ban(base, rec.get("access_token", ""),
+                                 rec.get("client_token", ""))
+        if res.get("banned") is True:
+            body = res.get("body")
+            info = self._apply_ban(body if isinstance(body, dict) else {})
+            self.emit("ban", info)
+        elif res.get("banned") is False:
+            m = banstate_mod.load(appdata)
+            if m:
+                # 管理员提前解封：清本地标记，下次可以正常进
+                banstate_mod.clear(appdata)
+                self._log("[ban] 服务端已解封，本地标记已清除")
+                self.emit("ban_cleared", {"reason": m.get("reason") or ""})
+        # banned is None（网络错误/令牌失效）= 本次查不到，绝不当成封禁
 
     def auth_login(self, username: str, password: str) -> dict:
         base = self._auth_base()
@@ -1433,6 +1709,20 @@ class Api:
         save_settings(self.settings)
         self._log("[auth] 已退出登录，档位与模式已重置")
         return {"ok": True, "state": self._auth_state()}
+
+    def auth_delete_account(self) -> dict:
+        """申请注销当前账号（需求 20261223 一.2）。
+
+        冷静期与 QQ 禁绑规则在服务端执行；界面文案已写明 7 天 / 封禁期 30 天。
+        """
+        rec = auth_mod.load(appdata_dir())
+        if not rec:
+            return {"ok": False, "error": "先登录。"}
+        base = rec.get("api") or self._auth_base()
+        r = auth_mod.delete_account(base, rec.get("access_token", ""),
+                                    rec.get("client_token", ""))
+        self._log(f"[auth] 申请注销账号: ok={r.get('ok')} {r.get('error') or ''}")
+        return r
 
     def auth_bind_code(self) -> dict:
         """申请 QQ 绑定码。需要已登录，用 token 认人。"""
@@ -1624,6 +1914,10 @@ class Api:
 
     def launch(self) -> dict:
         """不检查文件，直接启动。供界面在「已就绪」状态下调用。"""
+        # 封禁期内禁止再次启动：拦住并展示处罚信息（封禁到期后标记自动失效）
+        _b = self.ban_info()
+        if _b:
+            return {"ok": False, "banned": True, "error": self._ban_error_text(_b), "ban": _b}
         # 强制绑定 QQ 的总闸。前端把「下一步」置灰只是体验，绕不过去的人
         # 可以直接调这个 RPC，所以判一次在这里。查不到状态一律当没绑：
         # 宁可让他重试，也不能因为一次网络抖动就放行。
@@ -1662,6 +1956,9 @@ class Api:
     # ── 主流程 ──
     def start(self) -> dict:
         """下载/校验 + 启动。整体在后台线程里跑。"""
+        _b = self.ban_info()
+        if _b:
+            return {"ok": False, "banned": True, "error": self._ban_error_text(_b), "ban": _b}
         if not self._busy.acquire(blocking=False):
             return {"ok": False, "error": "任务已在进行中"}
         try:
@@ -1745,13 +2042,27 @@ class Api:
     def _launch_now(self, java: str):
         from launch import build_command
 
+        try:
+            _b = self.ban_info()
+        except Exception:
+            _b = None
+        if _b:
+            self.emit("error", {"text": self._ban_error_text(_b), "banned": True})
+            return
+
         # 内存/参数按「系列」算：test- 前缀只是文件集不同，内存口径一样，
         # 传 test-full 进去会让 recommend() 认不出是哪个系列。
         family = self.variant_family() or jvm_mod.recommend_variant(
             self.hw, self.settings.get("bench"))[0]
+        _cb = self.settings.get("bench")
+        try:
+            _bench = _cb if self._bench_fresh(_cb) else None
+        except Exception:
+            _bench = None
         rec = jvm_mod.recommend(self.hw, family,
                                 self.settings.get("memory_mb"),
-                                bool(self.settings.get("prefer_zgc")))
+                                bool(self.settings.get("prefer_zgc")),
+                                bench=_bench)
 
         srv = self.server_choice()
         addr = srv.get("address") if (srv.get("auto_join") and
@@ -1851,6 +2162,15 @@ class Api:
                                      stderr=subprocess.STDOUT if err_fh else subprocess.DEVNULL,
                                      startupinfo=si)
         self.emit("phase", {"phase": "running", "text": "游戏已启动"})
+        # 上次 1% low 过低时的提醒 → 仅在这一次启动尝试提高游戏进程优先级（Windows）
+        if sys.platform == "win32" and self.settings.get("boost_priority_next"):
+            _ok = self._boost_windows_priority(self.proc.pid)
+            self.settings["boost_priority_next"] = False
+            try:
+                save_settings(self.settings)
+            except Exception:
+                pass
+            self._log(f"[launch] 1% low 偏低 → 本次启动提高进程优先级：{'成功' if _ok else '失败'}")
         self._bump_launch_count()
 
         code = self.proc.wait()
@@ -1884,9 +2204,15 @@ class Api:
                     self._last_crash.get("kind"), self._last_crash.get("reason"),
                     os.path.basename(self._last_crash.get("path") or "")))
         if code != 0:
-            text = (f"游戏崩溃了（代码 {code}）· 可把崩溃日志另存后发给管理员"
-                    if self._last_crash else
-                    f"启动失败（代码 {code}）· 详细原因见 launcher.log")
+            _c: dict = self._last_crash if isinstance(self._last_crash, dict) else {}
+            _kind = str(_c.get("kind") or "")
+            if _kind and _kind != "unknown":
+                # 能识别原因就直接展示（类型 + 原因），不用玩家自己翻日志
+                text = f"游戏崩溃了：{_kind} · {_c.get('reason') or ''}".rstrip(" ·")
+            elif _c:
+                text = "游戏意外退出，未识别到具体原因 · 可把崩溃日志另存后发给管理员"
+            else:
+                text = f"启动失败（代码 {code}）· 详细原因见 launcher.log"
         else:
             text = f"游戏已退出（代码 {code}）"
         payload = {"phase": "exited", "code": code, "text": text}

@@ -312,6 +312,7 @@ function showBanGate(r){
   msg.textContent = r.error || '';
   const rows = [];
   if (r.reason) rows.push('原因：' + r.reason);
+  if (r.level) rows.push('处罚等级：' + r.level);
   rows.push('解封时间：' + (r.until ? new Date(r.until).toLocaleString() : '永久'));
   const w = r.wiped;
   if (w) rows.push('本机已清理：' + (w.files || 0) + ' 个文件（' + fmtBytes(w.bytes || 0) + '）');

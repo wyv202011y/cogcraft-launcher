@@ -270,6 +270,45 @@ async function renderAcctPanel(){
   }
   body.appendChild(qq);
 
+  // 注销账号（需求 20261223 一.2）：正常 7 天冷静期；封禁期内注销 30 天 + QQ 永久禁绑
+  const del = acctEl('div', 'card');
+  del.appendChild(acctEl('div', 'lab', '注销账号'));
+  del.appendChild(acctEl('div', 'ds',
+    '申请注销后冷静期 7 天。若正处于封禁期时注销：冷静期 30 天，并且该 QQ 号永久禁止再次注册并绑定。'));
+  const delActs = acctEl('div', 'acct-actions');
+  const db = acctEl('button', 'btn sub', '注销账号…');
+  let delArmed = false, delTimer = null;
+  db.onclick = async () => {
+    if (!delArmed){
+      delArmed = true;
+      db.textContent = '确认注销？（点两次）';
+      delTimer = setTimeout(() => { delArmed = false; db.textContent = '注销账号…'; }, 4000);
+      return;
+    }
+    clearTimeout(delTimer);
+    delArmed = false;
+    db.disabled = true;
+    try {
+      const r = await api.auth_delete_account();
+      if (r && r.ok){
+        const days = r.cooling_days || r.days || 7;
+        toast('注销申请已提交，冷静期 ' + days + ' 天');
+        db.textContent = '已申请注销';
+      } else {
+        toast((r && r.error) || '注销失败');
+        db.textContent = '注销账号…';
+        db.disabled = false;
+      }
+    } catch (e){
+      toast('注销失败：' + ((e && e.message) || e));
+      db.textContent = '注销账号…';
+      db.disabled = false;
+    }
+  };
+  delActs.appendChild(db);
+  del.appendChild(delActs);
+  body.appendChild(del);
+
   // 回主界面
   const close = acctEl('button', 'btn sub', '返回');
   close.style.marginTop = '6px';

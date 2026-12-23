@@ -36,6 +36,13 @@ function handleEvent(kind, data){
     toast(data.text || '已自动整理客户端文件');
   } else if (kind === 'bench') {
     applyBench(data);
+  } else if (kind === 'ban') {
+    // 后端每分钟查到的封禁（或登录/启动时 403）：立即展示处罚信息并封死按钮
+    toast('账号已被封禁');
+    try { api.state().then(render).catch(() => {}); } catch (e) {}
+  } else if (kind === 'ban_cleared') {
+    toast('封禁已解除');
+    try { api.state().then(render).catch(() => {}); } catch (e) {}
   } else if (kind === 'auth') {
     // 后端补全了昵称（老凭证只有 token）：重拉一次 state 重画账号卡
     try { api.state().then(render).catch(() => {}); } catch (e) {}

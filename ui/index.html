@@ -48,6 +48,18 @@
     </div>
   </div>
 
+  <!-- 资源管理面板（需求 20261223 二.1）：光影 / 材质包 / 本地存档，添加与删除 -->
+  <div class="panel" id="resPanel">
+    <div class="phead"><h2>资源管理</h2><p>光影 · 材质包 · 本地存档（封禁清理时不会被删）</p></div>
+    <div class="pbody">
+      <div class="col" id="resBody"></div>
+    </div>
+    <div class="pfoot">
+      <div class="spacer"></div>
+      <button class="btn sub" id="btnCloseRes" style="width:110px">关闭</button>
+    </div>
+  </div>
+
   <div class="main">
     <div class="grid"></div>
     <div class="hero">
@@ -171,11 +183,13 @@
         <div class="card">
           <div class="lab">JVM 参数<span style="margin-left:auto;font-size:10.5px;color:var(--t-ghost)">自动生成</span></div>
           <div class="args mono" id="jvmArgs" style="margin-top:8px">—</div>
+          <div class="hint" id="jvmMode" style="margin-top:6px">—</div>
         </div>
       </div>
     </div>
     <div class="pfoot">
       <button class="btn sub" id="btnReset">恢复推荐</button>
+      <button class="btn sub" id="btnRes" style="width:96px">资源管理</button>
       <button class="btn sub" id="btnOnboard" style="width:96px">重新引导</button>
       <button class="btn sub" id="btnCrashExport" style="width:auto;padding:0 16px">导出崩溃日志</button>
       <div class="spacer"></div>
@@ -212,5 +226,6 @@
 <script src="js/11-links.js"></script>
 <script src="js/12-donate.js"></script>
 <script src="js/13-theme.js"></script>
+<script src="js/14-resources.js"></script>
 </body>
 </html>

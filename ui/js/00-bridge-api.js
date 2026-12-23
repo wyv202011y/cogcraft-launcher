@@ -64,7 +64,15 @@ function realApi(HWD){
     export_crash_log: async () => clone((window.__CRASH_EXPORT || {
       ok:true, name:'cogcraft-crash-20261217-191703.txt',
       path:'/Users/demo/Desktop/cogcraft-crash-20261217-191703.txt'})),
-    reveal_file: async () => ({ok:true})
+    reveal_file: async () => ({ok:true}),
+    // 资源管理 / 注销账号（需求 20261223）：预览态给空列表 & 未开放提示
+    list_resources: async () => clone({ok:true, groups:[
+      {id:'shaderpacks', label:'光影', path:'', items:[]},
+      {id:'resourcepacks', label:'材质包', path:'', items:[]},
+      {id:'saves', label:'本地存档', path:'', items:[]}]}),
+    import_resource: async () => ({ok:false, cancelled:true}),
+    delete_resource: async () => ({ok:false, error:'预览模式不删文件'}),
+    auth_delete_account: async () => ({ok:false, error:'注销功能暂未开放（服务端接口未上线）'})
   };
 }
 
@@ -122,7 +130,13 @@ function mockApi(){
     },
     // 赞助引导（Phase 6）：默认不弹（真机要看启动次数）。预览加 ?donate=1 直接看卡片
     launch_count: location.search.indexOf('donate=1') >= 0 ? 12 : 3,
-    donate_prompt: false
+    donate_prompt: false,
+    // 封禁态预览（需求 20261223 一.1）：加 ?ban=1 看「账号已被封禁」条 + 按钮置灰
+    ban: /[?&]ban=1/.test(location.search) ? {
+      ban_id:'preview', reason:'使用作弊模组（预览）', level:'L3',
+      until: Date.now() + 86400000, permanent:false, player:'Wangyingbo'
+    } : null,
+    ban_expired: null
   };
   const clone = (o) => JSON.parse(JSON.stringify(o));
   return {
@@ -171,6 +185,18 @@ function mockApi(){
     export_crash_log: async () => clone((window.__CRASH_EXPORT || {
       ok:true, name:'cogcraft-crash-20261217-191703.txt',
       path:'C:\\Users\\demo\\Desktop\\cogcraft-crash-20261217-191703.txt'})),
-    reveal_file: async () => ({ok:true})
+    reveal_file: async () => ({ok:true}),
+    // 资源管理（需求 20261223）：预览态与真后端同形，方便截图/点按走通
+    list_resources: async () => clone({ok:true, groups:[
+      {id:'shaderpacks', label:'光影', path:'D:\\CogCraft\\cogcraft-client\\shaderpacks',
+       items:[{name:'ComplementaryShaders.zip', is_dir:false, size:4294967, mtime:0}]},
+      {id:'resourcepacks', label:'材质包', path:'',
+       items:[{name:'VanillaTweaks.zip', is_dir:false, size:1048576, mtime:0}]},
+      {id:'saves', label:'本地存档', path:'',
+       items:[{name:'新的世界', is_dir:true, size:31457280, mtime:0}]}]}),
+    import_resource: async (k) => ({ok:true, added:['新文件.zip'], skipped:[],
+      list:{ok:true, groups:[{id:k,label:k,path:'',items:[{name:'新文件.zip',is_dir:false,size:1024,mtime:0}]}]}}),
+    delete_resource: async () => ({ok:true, list:{ok:true, groups:[]}}),
+    auth_delete_account: async () => ({ok:false, error:'注销功能暂未开放（服务端接口未上线）'})
   };
 }

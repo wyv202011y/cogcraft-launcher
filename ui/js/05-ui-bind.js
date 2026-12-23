@@ -14,7 +14,7 @@ $('btnMain').onclick = async () => {
 // 以前两个面板各有各的开关，设置开着时点账号胶囊，账号面板只是垫在下面一层
 // —— 玩家看到的是「点了没反应」。顺带把顶栏图标的高亮一起对上。
 function closePanels(except){
-  ['panel', 'acctPanel'].forEach(function(id){
+  ['panel', 'acctPanel', 'resPanel'].forEach(function(id){
     if (id === except) return;
     const el = $(id);
     if (el) el.classList.remove('on');

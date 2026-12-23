@@ -139,6 +139,18 @@ STATES = {
                       " wiped:{files:128, bytes:734003200}};"
                       " render(st); });",
                       "?mock=1"),
+    # 注销冷静期（2026-12-24）：主屏提示条 + 主按钮置灰；仍可登录、账号面板可取消注销
+    "30-注销冷静期": (
+                      "MOCK_API.state().then(function(st){ S=st;"
+                      " st.deleting={effective_at: Date.now()+7*86400000, effective_at_iso:''};"
+                      " render(st); });",
+                      "?mock=1"),
+    # L1 严厉警告弹窗（警告整改）：端内弹窗，点「我已知悉」回执
+    "31-警告弹窗": (
+                      "MOCK_API.state().then(function(st){ S=st; render(st);"
+                      " showWarnModal({warn_id:1,"
+                      " message:'您的行为已违反cogcraft管理规范，现进行严厉警告，请及时调整以下违规行为“在主城公共频道刷屏”'}); });",
+                      "?mock=1"),
     "10-引导-硬件检测": ("MOCK_API.state().then(function(st){ S=st; window.__wiz(2); });",
                       "?mock=1&onboard=1"),
     "11-引导-选版本":  ("MOCK_API.state().then(function(st){ S=st; window.__wiz(3); });",

@@ -565,3 +565,28 @@ input[type=text]:focus{ border-color:var(--focus-line); }
 .teststrip .x{ margin-left:auto; padding-left:10px; cursor:pointer;
   color:var(--strip-x); font-size:12px; line-height:1; }
 .teststrip .x:hover{ color:var(--strip-fg); }
+
+/* ── 注销冷静期提示条（非阻断，2026-12-24 口径） ── */
+.delbar{ position:relative; z-index:2; width:384px; margin-top:4px; margin-bottom:12px;
+  padding:10px 12px; text-align:left;
+  background:rgba(224,169,74,.10); border:1px solid rgba(224,169,74,.32); border-radius:10px; }
+.delbar .bbinfo{ display:flex; flex-direction:column; gap:3px; }
+.delbar .bbinfo b{ font-size:12.5px; color:#e0a94a; font-weight:600; }
+.delbar .bbinfo span{ font-size:11.5px; color:var(--muted2); line-height:1.5; word-break:break-word; }
+
+/* ── L1 警告弹窗（警告整改） ── */
+.warnmodal{ position:fixed; inset:0; z-index:85; display:flex;
+  align-items:center; justify-content:center; padding:28px;
+  background:var(--scrim); backdrop-filter:blur(3px); }
+.warnmodal[hidden]{ display:none; }
+.warn-card{ width:100%; max-width:430px; background:var(--bg2);
+  border:1px solid rgba(224,169,74,.45); border-radius:16px; padding:26px 26px 20px;
+  text-align:center; box-shadow:0 24px 60px var(--shadow); }
+.warn-ico{ width:38px; height:38px; margin:0 auto 12px; border-radius:50%;
+  display:flex; align-items:center; justify-content:center;
+  background:rgba(224,169,74,.15); border:1px solid rgba(224,169,74,.45);
+  color:#e0a94a; font-size:19px; font-weight:700; }
+.warn-title{ font-size:17px; font-weight:650; color:#e0a94a; }
+.warn-msg{ margin-top:12px; font-size:13px; line-height:1.85; color:var(--fg2);
+  text-align:left; white-space:pre-wrap; word-break:break-word; }
+.warn-ok{ width:100%; margin-top:18px; height:42px; }

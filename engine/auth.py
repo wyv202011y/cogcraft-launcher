@@ -281,31 +281,37 @@ def validate(base: str, access_token: str, client_token: str = "") -> bool:
     return status == 204
 
 
-def check_ban(base: str, access_token: str, client_token: str = "") -> dict:
-    """问服务端：这个账号当前是否被封禁（客户端每分钟检查用）。
+def check_ban(base: str, access_token: str, client_token: str = "", eid: str = "") -> dict:
+    """问服务端账号状态（每 60s 一次 + 登录后立刻问一次，POST /ban/status）。
 
-    2026-12-23 口径：封禁不拦登录（登录态保留，启动器照常进账号面板），
-    只在进服时由服务端 /join、/hasJoined 拒。封禁状态单独走 POST /ban/status：
-      · 200 {"banned": False}              —— 没封
-      · 200 {"banned": True, reason / until / level / kind / operator}
-                                           —— 封了（返回 {"banned": True, "body": {...}}）
-      · 403 令牌失效 / 5xx / 网络 / 其他   —— {"banned": None, "error": "..."}
-        绝不能被当成"封禁"（宁可漏查一次，不能把没被封的玩家误杀/误删资源）。
+    2026-12-23/24 口径：封禁、注销冷静期都不拦登录（登录态保留，启动器照常进账号面板），
+    只在进服时由服务端 /join、/hasJoined 拒。返回：
+      · {"banned": False, "deleting": bool, "delete_effective_at": ms|None, "warn": {...}|None}
+      · {"banned": True, "body": 封禁体, "deleting": ..., ...}
+      · {"banned": None, "error": "..."}  —— 令牌失效 / 5xx / 网络 / 未知：绝不当封禁
 
     兼容旧认证服：没有 /ban/status（404）时退回旧口径 /validate 的 403 COGCRAFT_BANNED。
     """
+    payload_in = {"accessToken": access_token, "clientToken": client_token}
+    if eid:
+        payload_in["eid"] = eid
     try:
-        status, body = _post(f"{base}/ban/status",
-                             {"accessToken": access_token, "clientToken": client_token})
+        status, body = _post(f"{base}/ban/status", payload_in)
     except AuthError as e:
         return {"banned": None, "error": e.message}
     payload = body if isinstance(body, dict) else {}
     if status == 200:
-        if payload.get("banned") is True:
-            return {"banned": True, "body": payload}
-        if payload.get("banned") is False:
-            return {"banned": False}
-        return {"banned": None, "status": status, "error": "服务端封禁状态格式异常"}
+        if "banned" not in payload:
+            return {"banned": None, "status": status, "error": "服务端账号状态格式异常"}
+        out: dict = {"banned": bool(payload.get("banned"))}
+        if out["banned"]:
+            out["body"] = payload
+        out["deleting"] = bool(payload.get("deleting"))
+        if payload.get("delete_effective_at"):
+            out["delete_effective_at"] = int(payload.get("delete_effective_at") or 0)
+            out["delete_effective_at_iso"] = str(payload.get("delete_effective_at_iso") or "")
+        out["warn"] = payload.get("warn") if isinstance(payload.get("warn"), dict) else None
+        return out
     if status == 404:
         try:
             st2, b2 = _post(f"{base}/validate",
@@ -314,13 +320,42 @@ def check_ban(base: str, access_token: str, client_token: str = "") -> dict:
             return {"banned": None, "error": e.message}
         p2 = b2 if isinstance(b2, dict) else {}
         if st2 == 204:
-            return {"banned": False}
+            return {"banned": False, "deleting": False, "warn": None}
         if st2 == 403 and (p2.get("error") == "COGCRAFT_BANNED" or p2.get("banned")):
-            return {"banned": True, "body": p2}
+            return {"banned": True, "body": p2, "deleting": False, "warn": None}
         msg2 = p2.get("errorMessage") or p2.get("error") or f"HTTP {st2}"
         return {"banned": None, "status": st2, "error": str(msg2)}
     msg = payload.get("errorMessage") or payload.get("error") or f"HTTP {status}"
     return {"banned": None, "status": status, "error": str(msg)}
+
+
+def warn_ack(base: str, access_token: str, client_token: str = "", warn_id: int = 0) -> dict:
+    """L1 警告弹窗展示完回执（POST /warn/ack）。失败不抛，下次轮询会再给。"""
+    try:
+        status, body = _post(f"{base}/warn/ack",
+                             {"accessToken": access_token, "clientToken": client_token,
+                              "warnId": int(warn_id)})
+    except AuthError as e:
+        return {"ok": False, "error": e.message}
+    if status == 200 and isinstance(body, dict):
+        return {**body, "ok": True}
+    return {"ok": False, "status": status, "error": f"HTTP {status}"}
+
+
+def cancel_delete_account(base: str, access_token: str, client_token: str = "") -> dict:
+    """冷静期内撤销注销（POST /account/delete/cancel）。撤销后账号恢复正常
+    （若本来在封禁期则继续封禁，封禁记录不受影响）。"""
+    try:
+        status, body = _post(f"{base}/account/delete/cancel",
+                             {"accessToken": access_token, "clientToken": client_token})
+    except AuthError as e:
+        return {"ok": False, "error": e.message}
+    if status == 200 and isinstance(body, dict):
+        return {**body, "ok": bool(body.get("ok", True))}
+    msg = ""
+    if isinstance(body, dict):
+        msg = str(body.get("errorMessage") or body.get("error") or "")
+    return {"ok": False, "error": msg or f"取消注销失败（HTTP {status}）", "status": status}
 
 
 def delete_account(base: str, access_token: str, client_token: str = "") -> dict:

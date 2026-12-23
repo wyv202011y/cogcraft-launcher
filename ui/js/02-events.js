@@ -43,6 +43,13 @@ function handleEvent(kind, data){
   } else if (kind === 'ban_cleared') {
     toast('封禁已解除');
     try { api.state().then(render).catch(() => {}); } catch (e) {}
+  } else if (kind === 'warn') {
+    // L1 严厉警告（警告整改）：端内弹窗，点「我已知悉」回执
+    showWarnModal(data);
+  } else if (kind === 'deleting' || kind === 'deleting_cleared') {
+    // 注销冷静期开始/结束：主屏刷新（仍可登录，账号面板可取消注销）
+    if (kind === 'deleting_cleared') toast('已取消注销，账号恢复正常');
+    try { api.state().then(render).catch(() => {}); } catch (e) {}
   } else if (kind === 'auth') {
     // 后端补全了昵称（老凭证只有 token）：重拉一次 state 重画账号卡
     try { api.state().then(render).catch(() => {}); } catch (e) {}
@@ -181,3 +188,31 @@ function toast(t){
 
 // ── 启动器自更新：在启动器里下完、换好、自己重启 ──
 // 以前点了只是把浏览器拉起来跳官网，玩家还得自己下包解压覆盖 —— 那一步现在没了。
+
+
+// ── L1 严厉警告弹窗（警告整改，2026-12-24）──
+// /ban/status 带 warn 时后端 emit；同一条未回执前每分钟会重复带来，按 warn_id 去重只弹一次。
+let _warnOpenId = 0;
+function showWarnModal(w){
+  if (!w || !w.warn_id) return;
+  const id = Number(w.warn_id);
+  if (_warnOpenId === id) return;
+  _warnOpenId = id;
+  const msg = $('warnMsg'), modal = $('warnModal');
+  if (!msg || !modal) return;
+  msg.textContent = w.message || w.reason || '';
+  modal.hidden = false;
+}
+document.addEventListener('DOMContentLoaded', function(){
+  const ok = $('warnOk'), modal = $('warnModal');
+  if (!ok || !modal) return;
+  ok.addEventListener('click', async function(){
+    const id = _warnOpenId;
+    modal.hidden = true;
+    try {
+      const r = await api.auth_warn_ack(id);
+      if (r && r.ok) toast('已确认收到警告');
+    } catch (e) {}
+    _warnOpenId = 0;   // 回执失败时下一轮会重新弹
+  });
+});

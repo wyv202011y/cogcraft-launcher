@@ -38,13 +38,14 @@ import shutdown as shutdown_mod
 import auth as auth_mod  # noqa: E402  # noqa: E402
 import banwipe as banwipe_mod  # noqa: E402
 import banstate as banstate_mod  # noqa: E402
+import delstate as delstate_mod  # noqa: E402
 import crash as crash_mod  # noqa: E402
 import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，见该文件顶部
 
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.17"
+VERSION = "1.2.18"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -728,6 +729,11 @@ class Api:
                 ban_expired = banstate_mod.take_expired(appdata_dir())
             except Exception:
                 ban_expired = None
+        # 注销冷静期标记：主屏禁启动 + 账号面板显示「取消注销」（2026-12-24 口径）
+        try:
+            del_info = delstate_mod.load(appdata_dir())
+        except Exception:
+            del_info = None
 
         return {
             "hardware": self.hw,
@@ -735,6 +741,8 @@ class Api:
             # 封禁：生效中的标记（界面置灰主按钮+展示处罚信息）；到期刚解除的标记（提示重新准备资源）
             "ban": ban_info,
             "ban_expired": ban_expired,
+            # 注销冷静期：生效中标记（同样不可连服；账号面板可取消注销）
+            "deleting": del_info,
             "variants": variants,
             "variant": variant_id,
             "variant_family": family,
@@ -1537,6 +1545,7 @@ class Api:
             save_settings(self.settings)
             self._log(f"[auth] 注册并登录成功: {reg.get('name')}")
             self._clear_foreign_ban(reg.get("name") or username)
+            delstate_mod.clear(appdata_dir())
             self._ban_check_now()             # 封禁不拦登录：拉一次状态写标记（禁连服）
             self.refresh_tier(force=True)     # 新账号一律 normal，问一次不吃亏
             return {"ok": True, "state": self._auth_state()}
@@ -1629,6 +1638,25 @@ class Api:
         except Exception:
             return None
 
+    def del_info(self) -> dict | None:
+        """当前生效的注销冷静期标记（无 → None）。"""
+        try:
+            return delstate_mod.load(appdata_dir())
+        except Exception:
+            return None
+
+    def _delete_error_text(self, info: dict) -> str:
+        """注销冷静期文案：账号还在冷静期，不能连服，可去账号面板取消注销。"""
+        iso = str(info.get("effective_at_iso") or "")
+        if not iso:
+            try:
+                iso = time.strftime("%Y-%m-%d %H:%M",
+                                    time.localtime(int(info.get("effective_at") or 0) / 1000))
+            except Exception:
+                iso = ""
+        tail = ("到期时间：" + iso + "。") if iso else ""
+        return "账号注销冷静期中，无法连接服务器（" + tail + "如需恢复请到账号面板取消注销）"
+
     def _ban_error_text(self, info: dict) -> str:
         """把封禁标记拼成给玩家看的处罚信息（原因 / 处罚等级 / 解封时间）。"""
         parts = []
@@ -1688,8 +1716,12 @@ class Api:
         if not rec or not rec.get("access_token"):
             return
         base = rec.get("api") or self._auth_base()
+        try:
+            eid = str((self._device_info() or {}).get("eid") or "")
+        except Exception:
+            eid = ""
         res = auth_mod.check_ban(base, rec.get("access_token", ""),
-                                 rec.get("client_token", ""))
+                                 rec.get("client_token", ""), eid=eid)
         if res.get("banned") is True:
             body = res.get("body")
             info = self._apply_ban(body if isinstance(body, dict) else {})
@@ -1701,7 +1733,26 @@ class Api:
                 banstate_mod.clear(appdata)
                 self._log("[ban] 服务端已解封，本地标记已清除")
                 self.emit("ban_cleared", {"reason": m.get("reason") or ""})
-        # banned is None（网络错误/令牌失效）= 本次查不到，绝不当成封禁
+            # 注销冷静期（2026-12-24 口径）：登录态保留、可再登录，只标冷静期 + 禁连服
+            old_del = delstate_mod.load(appdata)
+            if res.get("deleting"):
+                dinfo = delstate_mod.save(appdata,
+                                          int(res.get("delete_effective_at") or 0),
+                                          str(res.get("delete_effective_at_iso") or ""))
+                if (not old_del
+                        or int(old_del.get("effective_at") or 0) != dinfo["effective_at"]):
+                    self._log("[delete] 注销冷静期中：到期="
+                              + (dinfo.get("effective_at_iso") or str(dinfo["effective_at"])))
+                    self.emit("deleting", dinfo)
+            elif old_del:
+                delstate_mod.clear(appdata)
+                self._log("[delete] 注销已撤销/结清，本地冷静期标记已清除")
+                self.emit("deleting_cleared", {})
+        # banned is None（网络错误/令牌失效）= 本次查不到，绝不当封禁
+        # L1 严厉警告（警告整改）：弹窗提醒；未 ack 前每轮都会带回来，前端弹窗按 warn_id 去重
+        w = res.get("warn")
+        if isinstance(w, dict) and w.get("warn_id"):
+            self.emit("warn", w)
 
     def auth_login(self, username: str, password: str) -> dict:
         base = self._auth_base()
@@ -1714,6 +1765,7 @@ class Api:
             save_settings(self.settings)
             self._log(f"[auth] 登录成功: {rec.get('player_name')}")
             self._clear_foreign_ban(rec.get("player_name") or username)
+            delstate_mod.clear(appdata_dir())   # 换号登录：清旧号冷静期标记，稍后按服务端状态重建
             self._ban_check_now()             # 封禁不拦登录：拉一次状态写标记（禁连服）
             # 登录后立刻问档位：测试模式能不能用由它决定。
             # 拉不到只写日志，绝不让登录失败。
@@ -1731,6 +1783,7 @@ class Api:
     def auth_logout(self) -> dict:
         """退出登录 = 清掉本地 token，回到登录页重新输入。"""
         auth_mod.clear(appdata_dir())
+        delstate_mod.clear(appdata_dir())
         # 身份没了，档位与测试模式必须一起收回 —— 否则下一个人在这台机器上
         # 打开启动器，会直接顶着上一个人的 beta 权限看到测试变体。
         self.settings["tier"] = "normal"
@@ -1752,6 +1805,42 @@ class Api:
         r = auth_mod.delete_account(base, rec.get("access_token", ""),
                                     rec.get("client_token", ""))
         self._log(f"[auth] 申请注销账号: ok={r.get('ok')} {r.get('error') or ''}")
+        if r.get("ok"):
+            # 立刻同步：写入冷静期标记（禁连服），登录态保留不踢
+            self._ban_check_now()
+        return r
+
+    def auth_cancel_delete(self) -> dict:
+        """注销冷静期内取消注销（账号面板点取消 + 二次确认）。
+
+        撤销后账号恢复正常；若本来处于封禁状态则继续封禁（封禁记录不动）。
+        """
+        rec = auth_mod.load(appdata_dir())
+        if not rec:
+            return {"ok": False, "error": "先登录。"}
+        base = rec.get("api") or self._auth_base()
+        r = auth_mod.cancel_delete_account(base, rec.get("access_token", ""),
+                                           rec.get("client_token", ""))
+        self._log(f"[auth] 取消注销: ok={r.get('ok')} {r.get('error') or ''}")
+        if r.get("ok"):
+            delstate_mod.clear(appdata_dir())
+            self._ban_check_now()          # 本来封禁 → 标记拉回来；正常账号 → 无标记
+        return r
+
+    def auth_warn_ack(self, warn_id: int = 0) -> dict:
+        """L1 警告弹窗点「我已知悉」后回执（服务端标记已读，不再弹）。"""
+        rec = auth_mod.load(appdata_dir())
+        if not rec:
+            return {"ok": False, "error": "先登录。"}
+        base = rec.get("api") or self._auth_base()
+        try:
+            wid = int(warn_id or 0)
+        except (TypeError, ValueError):
+            wid = 0
+        r = auth_mod.warn_ack(base, rec.get("access_token", ""),
+                              rec.get("client_token", ""), wid)
+        if not r.get("ok"):
+            self._log(f"[warn] 警告回执失败 warn_id={wid}: {r.get('error') or r.get('status')}")
         return r
 
     def auth_bind_code(self) -> dict:
@@ -1948,6 +2037,11 @@ class Api:
         _b = self.ban_info()
         if _b:
             return {"ok": False, "banned": True, "error": self._ban_error_text(_b), "ban": _b}
+        # 注销冷静期同样不可连接服务器（登录态保留，可在账号面板取消注销）
+        _d = self.del_info()
+        if _d:
+            return {"ok": False, "deleting": True, "error": self._delete_error_text(_d),
+                    "deleting_info": _d}
         # 强制绑定 QQ 的总闸。前端把「下一步」置灰只是体验，绕不过去的人
         # 可以直接调这个 RPC，所以判一次在这里。查不到状态一律当没绑：
         # 宁可让他重试，也不能因为一次网络抖动就放行。
@@ -1989,6 +2083,10 @@ class Api:
         _b = self.ban_info()
         if _b:
             return {"ok": False, "banned": True, "error": self._ban_error_text(_b), "ban": _b}
+        _d = self.del_info()
+        if _d:
+            return {"ok": False, "deleting": True, "error": self._delete_error_text(_d),
+                    "deleting_info": _d}
         if not self._busy.acquire(blocking=False):
             return {"ok": False, "error": "任务已在进行中"}
         try:
@@ -2078,6 +2176,13 @@ class Api:
             _b = None
         if _b:
             self.emit("error", {"text": self._ban_error_text(_b), "banned": True})
+            return
+        try:
+            _d = self.del_info()
+        except Exception:
+            _d = None
+        if _d:
+            self.emit("error", {"text": self._delete_error_text(_d), "deleting": True})
             return
 
         # 内存/参数按「系列」算：test- 前缀只是文件集不同，内存口径一样，

@@ -72,7 +72,9 @@ function realApi(HWD){
       {id:'saves', label:'本地存档', path:'', items:[]}]}),
     import_resource: async () => ({ok:false, cancelled:true}),
     delete_resource: async () => ({ok:false, error:'预览模式不删文件'}),
-    auth_delete_account: async () => ({ok:false, error:'注销功能暂未开放（服务端接口未上线）'})
+    auth_delete_account: async () => ({ok:false, error:'注销功能暂未开放（服务端接口未上线）'}),
+    auth_cancel_delete: async () => ({ok:false, error:'预览模式不支持取消注销'}),
+    auth_warn_ack: async () => ({ok:true})
   };
 }
 
@@ -197,6 +199,8 @@ function mockApi(){
     import_resource: async (k) => ({ok:true, added:['新文件.zip'], skipped:[],
       list:{ok:true, groups:[{id:k,label:k,path:'',items:[{name:'新文件.zip',is_dir:false,size:1024,mtime:0}]}]}}),
     delete_resource: async () => ({ok:true, list:{ok:true, groups:[]}}),
-    auth_delete_account: async () => ({ok:false, error:'注销功能暂未开放（服务端接口未上线）'})
+    auth_delete_account: async () => ({ok:false, error:'注销功能暂未开放（服务端接口未上线）'}),
+    auth_cancel_delete: async () => ({ok:false, error:'预览模式不支持取消注销'}),
+    auth_warn_ack: async () => ({ok:true})
   };
 }

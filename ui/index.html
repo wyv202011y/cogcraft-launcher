@@ -94,6 +94,13 @@
       </div>
     </div>
 
+    <div class="delbar" id="delBar" hidden>
+      <div class="bbinfo">
+        <b>账号注销冷静期中 · 无法连接服务器</b>
+        <span id="delBarMeta"></span>
+      </div>
+    </div>
+
     <div class="steps" id="steps"></div>
 
     <div class="prog">
@@ -236,5 +243,14 @@
 <script src="js/12-donate.js"></script>
 <script src="js/13-theme.js"></script>
 <script src="js/14-resources.js"></script>
+<!-- L1 严厉警告弹窗（警告整改）：/ban/status 带 warn 时弹出，点「我已知悉」回执 -->
+<div class="warnmodal" id="warnModal" hidden>
+  <div class="warn-card">
+    <div class="warn-ico">!</div>
+    <div class="warn-title">违规警告</div>
+    <div class="warn-msg" id="warnMsg"></div>
+    <button class="btn primary warn-ok" id="warnOk">我已知悉</button>
+  </div>
+</div>
 </body>
 </html>

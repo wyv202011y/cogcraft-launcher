@@ -94,6 +94,31 @@ try:
     check("200 banned true → banned True 带 body",
           r["banned"] is True and r["body"].get("level") == "L2", r)
 
+    # 2026-12-24：/ban/status 还带 deleting / delete_effective_at / warn；请求要带 eid 让设备封禁也生效
+    seen = []
+    def capture(url, payload=None, *a, **k):
+        seen.append((url, payload))
+        return (200, {"banned": False, "deleting": True, "delete_effective_at": 1890000000000,
+                      "delete_effective_at_iso": "2030-01-01 00:00:00",
+                      "warn": {"warn_id": 7, "reason": "刷屏", "message": "您的行为已违反cogcraft管理规范"}})
+    auth._post = capture
+    r = auth.check_ban("http://x", "t", "c", eid="ab" * 16)
+    check("200 带 deleting / delete_effective_at",
+          r["banned"] is False and r["deleting"] is True
+          and r["delete_effective_at"] == 1890000000000
+          and r["delete_effective_at_iso"] == "2030-01-01 00:00:00", r)
+    check("200 带 warn 警告体", r["warn"]["warn_id"] == 7 and "违反" in r["warn"]["message"])
+    check("/ban/status 请求带 eid", seen and seen[-1][1].get("eid") == "ab" * 16, seen)
+
+    seen2 = []
+    auth._post = lambda url, payload=None, *a, **k: (seen2.append((url, payload)) or (200, {"ok": True, "acked": True}))
+    wa = auth.warn_ack("http://x", "t", "c", 7)
+    check("warn_ack → /warn/ack 带 warnId", wa.get("ok") is True and "/warn/ack" in seen2[-1][0]
+          and seen2[-1][1].get("warnId") == 7, seen2)
+    ca = auth.cancel_delete_account("http://x", "t", "c")
+    check("cancel_delete_account → /account/delete/cancel",
+          ca.get("ok") is True and "/account/delete/cancel" in seen2[-1][0], seen2)
+
     auth._post = fake_post_factory(403, {"error": "ForbiddenOperationException",
                                          "errorMessage": "Invalid token."})
     r = auth.check_ban("http://x", "t", "c")
@@ -219,6 +244,42 @@ with tempfile.TemporaryDirectory() as ad, tempfile.TemporaryDirectory() as gd:
         check("登录态有、但启动/连服被拦", r.get("ok") is False and r.get("banned") is True, r)
     finally:
         (app_mod.appdata_dir, app_mod.save_settings, auth.login, auth.save, auth.check_ban) = orig
+
+print("== 注销冷静期 × 警告轮询：标记 / 事件 / 禁启动")
+with tempfile.TemporaryDirectory() as ad:
+    orig = (app_mod.appdata_dir, auth.check_ban)
+    app_mod.appdata_dir = lambda: ad
+    auth.save(ad, "https://x", {"accessToken": "t0k", "clientToken": "ct",
+                                "selectedProfile": {"id": "b" * 32, "name": "cooluser"}})
+    api = object.__new__(app_mod.Api)
+    api.settings = {}
+    api.manifest = None
+    api.hw = {}
+    api._log = lambda m: None
+    api._auth_base = lambda: "https://x"
+    api._device_info = lambda: {"eid": "cc" * 16}
+    api.game_dir = lambda: ad
+    emitted = []
+    api.emit = lambda k, d: emitted.append((k, d))
+    stub = {"banned": False, "deleting": True, "delete_effective_at": 1890000000000,
+            "delete_effective_at_iso": "2030-01-01 00:00:00",
+            "warn": {"warn_id": 3, "reason": "刷屏", "message": "MESSAGE-TEXT"}}
+    auth.check_ban = lambda *a, **k: dict(stub)
+    try:
+        api._ban_watch_tick()
+        di = api.del_info()
+        check("tick 写入冷静期标记", isinstance(di, dict) and int(di["effective_at"]) == 1890000000000, di)
+        check("tick emit deleting 事件", any(k == "deleting" for k, _ in emitted), emitted)
+        check("tick emit warn 事件", any(k == "warn" and d.get("warn_id") == 3 for k, d in emitted), emitted)
+        lr = api.launch()
+        check("冷静期内 launch 被拦", lr.get("ok") is False and lr.get("deleting") is True, lr)
+        emitted.clear()
+        auth.check_ban = lambda *a, **k: {"banned": False, "deleting": False, "warn": None}
+        api._ban_watch_tick()
+        check("冷静期结束后标记清除 + emit deleting_cleared",
+              api.del_info() is None and any(k == "deleting_cleared" for k, _ in emitted), emitted)
+    finally:
+        app_mod.appdata_dir, auth.check_ban = orig
 
 print()
 if fails:

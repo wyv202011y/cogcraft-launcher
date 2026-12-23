@@ -217,7 +217,7 @@ function render(st){
   $('jvmArgs').textContent = (mem.jvm_args || []).join(' ') || '—';
 
   // 封禁状态（需求 20261223 一.1）：放在最后，覆盖上面的按钮/文字态
-  if (typeof renderBan === 'function') renderBan(st.ban || null, st.ban_expired || null);
+  if (typeof renderBan === 'function') renderBan(st.ban || null, st.ban_expired || null, st.deleting || null);
   // JVM 自动调优模式（探测硬件选出来的模式）——给设置面板/诊断一行说明
   const jm = document.getElementById('jvmMode');
   if (jm) jm.textContent = mem.mode_reason ? (mem.mode_label + ' · ' + mem.mode_reason) : '—';
@@ -226,8 +226,22 @@ function render(st){
 // 封禁（2026-12-23 口径）：不整屏挡界面 —— 登录态保留、账号面板/设置照常可用，
 // 只在主屏顶部挂提示条 + 主按钮置灰禁止启动。进服由服务端 /join、/hasJoined 拒。
 let _banExpiredShown = false;
-function renderBan(ban, expired){
+function renderBan(ban, expired, deleting){
   const bar = $('banBar');
+  const dbar = $('delBar');
+  // 注销冷静期提示条：登录态保留，但同样不可连服；撤销入口在账号面板
+  if (dbar){
+    if (deleting){
+      const until = deleting.effective_at
+        ? new Date(deleting.effective_at).toLocaleString()
+        : (deleting.effective_at_iso || '—');
+      $('delBarMeta').textContent = '到期后账号将被永久删除 · 到期时间：' + until +
+        ' · 如需恢复请到账号面板点「取消注销」';
+      dbar.hidden = false;
+    } else {
+      dbar.hidden = true;
+    }
+  }
   if (ban){
     $('btnMain').disabled = true;
     $('btnMain').textContent = '账号已被封禁';
@@ -248,6 +262,15 @@ function renderBan(ban, expired){
     return;
   }
   if (bar) bar.hidden = true;
+  if (deleting){
+    $('btnMain').disabled = true;
+    $('btnMain').textContent = '注销冷静期中';
+    $('pText').textContent = '账号注销冷静期中，无法连接服务器（仍可登录并管理账号）';
+    $('pill').className = 'pill err';
+    $('pill').textContent = '⏳ 注销冷静期';
+    $('tbState').textContent = '注销冷静期';
+    return;
+  }
   if (expired && !_banExpiredShown){
     _banExpiredShown = true;
     toast('封禁已到期：请点「开始准备」重新下载游戏资源');

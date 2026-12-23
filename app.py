@@ -1536,6 +1536,7 @@ class Api:
             self.settings["player_name_set"] = True
             save_settings(self.settings)
             self._log(f"[auth] 注册并登录成功: {reg.get('name')}")
+            self._clear_foreign_ban(reg.get("name") or username)
             self.refresh_tier(force=True)     # 新账号一律 normal，问一次不吃亏
             return {"ok": True, "state": self._auth_state()}
         except auth_mod.AuthError as e:
@@ -1638,6 +1639,22 @@ class Api:
         parts.append("解封时间：" + (banstate_mod.until_text(u) if u else "永久"))
         return "账号处于封禁期，无法启动游戏（" + "；".join(parts) + "）"
 
+    def _clear_foreign_ban(self, player: str) -> None:
+        """封禁标记只锁对应账号：同一台电脑换别的账号登录，旧账号的标记必须清掉。
+
+        否则 A 被封 → B 登录成功 → 启动仍被 A 的本地标记拦住（服务端根本没封 B）。
+        """
+        try:
+            m = banstate_mod.load_raw(appdata_dir())
+            if not m:
+                return
+            owner = str(m.get("player") or "")
+            if player and owner and owner != str(player):
+                banstate_mod.clear(appdata_dir())
+                self._log(f"[ban] 旧封禁标记属于 {owner!r}，与当前账号 {player!r} 不同 → 已清除")
+        except Exception as e:
+            self._log(f"[ban] 清理异账号封禁标记失败: {e}")
+
     def _start_ban_watch(self) -> None:
         """每分钟检查一次封禁状态（需求 20261223 一.1）。"""
         if getattr(self, "_ban_watch_thread", None) and self._ban_watch_thread.is_alive():
@@ -1685,6 +1702,7 @@ class Api:
             self.settings["player_name_set"] = True
             save_settings(self.settings)
             self._log(f"[auth] 登录成功: {rec.get('player_name')}")
+            self._clear_foreign_ban(rec.get("player_name") or username)
             # 登录后立刻问档位：测试模式能不能用由它决定。
             # 拉不到只写日志，绝不让登录失败。
             self.refresh_tier(force=True)

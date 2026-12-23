@@ -147,6 +147,24 @@ with tempfile.TemporaryDirectory() as ad, tempfile.TemporaryDirectory() as gd:
         app_mod.appdata_dir = orig_appdata
         auth.load = orig_load
 
+print("== 换账号登录：清掉别个账号的封禁标记")
+with tempfile.TemporaryDirectory() as ad:
+    orig_appdata = app_mod.appdata_dir
+    app_mod.appdata_dir = lambda: ad
+    try:
+        api = object.__new__(app_mod.Api)
+        api.settings = {}
+        api._log = lambda msg: None
+        banstate.save(ad, banstate.normalize(
+            {"kind": "account", "reason": "A 被封", "until": 4102444800000}, "playerA"))
+        api._clear_foreign_ban("playerA")
+        check("同账号不清标记", api.ban_info() is not None)
+        api._clear_foreign_ban("playerB")
+        check("换账号登录 → 异账号标记清掉", api.ban_info() is None)
+    finally:
+        app_mod.appdata_dir = orig_appdata
+
+
 print()
 if fails:
     print(f"❌ {len(fails)} 项失败: {', '.join(fails)}")

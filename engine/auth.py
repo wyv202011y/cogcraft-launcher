@@ -11,6 +11,8 @@
   POST /authenticate {username, password} -> Yggdrasil 标准响应
   POST /validate   {accessToken, clientToken} -> 204 / 403
   POST /refresh    {accessToken, clientToken} -> 同 authenticate
+  POST /ban/status {accessToken, clientToken} -> 200 {banned: false} / {banned: true, reason…}
+                   （封禁不拦登录/校验：登录态保留，进服由 /join、/hasJoined 拒）
 """
 from __future__ import annotations
 
@@ -282,24 +284,41 @@ def validate(base: str, access_token: str, client_token: str = "") -> bool:
 def check_ban(base: str, access_token: str, client_token: str = "") -> dict:
     """问服务端：这个账号当前是否被封禁（客户端每分钟检查用）。
 
-    返回三种之一：
-      · {"banned": False}                      —— 204，没封
-      · {"banned": True, "body": {...}}        —— 403 COGCRAFT_BANNED，封禁体带
-                                                  reason / until / level / kind / operator
-      · {"banned": None, "error": "..."}       —— 网络错误 / 5xx / 令牌失效等
+    2026-12-23 口径：封禁不拦登录（登录态保留，启动器照常进账号面板），
+    只在进服时由服务端 /join、/hasJoined 拒。封禁状态单独走 POST /ban/status：
+      · 200 {"banned": False}              —— 没封
+      · 200 {"banned": True, reason / until / level / kind / operator}
+                                           —— 封了（返回 {"banned": True, "body": {...}}）
+      · 403 令牌失效 / 5xx / 网络 / 其他   —— {"banned": None, "error": "..."}
         绝不能被当成"封禁"（宁可漏查一次，不能把没被封的玩家误杀/误删资源）。
+
+    兼容旧认证服：没有 /ban/status（404）时退回旧口径 /validate 的 403 COGCRAFT_BANNED。
     """
     try:
-        status, body = _post(f"{base}/validate",
+        status, body = _post(f"{base}/ban/status",
                              {"accessToken": access_token, "clientToken": client_token})
     except AuthError as e:
         return {"banned": None, "error": e.message}
-    if status == 204:
-        return {"banned": False}
     payload = body if isinstance(body, dict) else {}
-    if status == 403 and (payload.get("error") == "COGCRAFT_BANNED"
-                          or payload.get("banned")):
-        return {"banned": True, "body": payload}
+    if status == 200:
+        if payload.get("banned") is True:
+            return {"banned": True, "body": payload}
+        if payload.get("banned") is False:
+            return {"banned": False}
+        return {"banned": None, "status": status, "error": "服务端封禁状态格式异常"}
+    if status == 404:
+        try:
+            st2, b2 = _post(f"{base}/validate",
+                            {"accessToken": access_token, "clientToken": client_token})
+        except AuthError as e:
+            return {"banned": None, "error": e.message}
+        p2 = b2 if isinstance(b2, dict) else {}
+        if st2 == 204:
+            return {"banned": False}
+        if st2 == 403 and (p2.get("error") == "COGCRAFT_BANNED" or p2.get("banned")):
+            return {"banned": True, "body": p2}
+        msg2 = p2.get("errorMessage") or p2.get("error") or f"HTTP {st2}"
+        return {"banned": None, "status": st2, "error": str(msg2)}
     msg = payload.get("errorMessage") or payload.get("error") or f"HTTP {status}"
     return {"banned": None, "status": status, "error": str(msg)}
 

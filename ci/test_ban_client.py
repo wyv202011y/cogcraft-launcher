@@ -4,7 +4,8 @@
 钉住：
   1. banwipe 只保留 shaderpacks / resourcepacks / saves，其余本地游戏资源全删；
   2. banstate 存到期时间（ms），临时封禁到期自动失效；永久封禁 until=0；
-  3. auth.check_ban：204=未封、403 COGCRAFT_BANNED=封、网络/5xx/未知=不当封禁；
+  3. auth.check_ban：/ban/status 200 判封禁（封禁不拦登录，登录态保留）；
+     403 令牌失效 / 5xx / 网络 / 未知 = 不当封禁；老服务端 404 回退 /validate 403；
   4. Api._apply_ban：写标记、删资源（保留白名单）、带出原因/等级/解封时间；
      封禁期内 launch()/start() 被拦并返回处罚信息；
   5. 重复封禁幂等、不碰白名单。
@@ -75,7 +76,7 @@ with tempfile.TemporaryDirectory() as ad:
     banstate.save(ad, perm)
     check("永久封禁不会过期", banstate.load(ad) is not None and banstate.take_expired(ad) is None)
 
-print("== auth.check_ban 三分支")
+print("== auth.check_ban 三分支（POST /ban/status）")
 orig_post = auth._post
 
 
@@ -84,19 +85,19 @@ def fake_post_factory(status, body):
 
 
 try:
-    auth._post = fake_post_factory(204, "")
-    check("204 → banned False", auth.check_ban("http://x", "t", "c")["banned"] is False)
+    auth._post = fake_post_factory(200, {"banned": False})
+    check("200 banned false → banned False", auth.check_ban("http://x", "t", "c")["banned"] is False)
 
-    auth._post = fake_post_factory(403, {"error": "COGCRAFT_BANNED", "banned": True,
+    auth._post = fake_post_factory(200, {"banned": True, "error": "COGCRAFT_BANNED", "banned": True,
                                          "reason": "r", "until": 5, "level": "L2"})
     r = auth.check_ban("http://x", "t", "c")
-    check("403 COGCRAFT_BANNED → banned True 带 body",
+    check("200 banned true → banned True 带 body",
           r["banned"] is True and r["body"].get("level") == "L2", r)
 
     auth._post = fake_post_factory(403, {"error": "ForbiddenOperationException",
                                          "errorMessage": "Invalid token."})
     r = auth.check_ban("http://x", "t", "c")
-    check("403 但令牌失效 → banned None（绝不当封禁）", r["banned"] is None, r)
+    check("403 令牌失效 → banned None（绝不当封禁）", r["banned"] is None, r)
 
     auth._post = fake_post_factory(503, {"error": "x"})
     check("503 → banned None", auth.check_ban("http://x", "t", "c")["banned"] is None)
@@ -105,6 +106,22 @@ try:
         raise auth.AuthError("连不上服务器")
     auth._post = raise_net
     check("网络异常 → banned None", auth.check_ban("http://x", "t", "c")["banned"] is None)
+
+    # 兼容老认证服（没有 /ban/status）：404 → 退回 /validate 的 403 COGCRAFT_BANNED 分支
+    def legacy_ban_403(url, *a, **k):
+        if url.endswith("/ban/status"):
+            return (404, {"detail": "Not Found"})
+        return (403, {"error": "COGCRAFT_BANNED", "banned": True, "level": "L3"})
+    auth._post = legacy_ban_403
+    r = auth.check_ban("http://x", "t", "c")
+    check("老服务端 404 回退：/validate 403 → 仍判封禁",
+          r["banned"] is True and r["body"].get("level") == "L3", r)
+
+    def legacy_ok(url, *a, **k):
+        return (204, "") if url.endswith("/validate") else (404, {"detail": "Not Found"})
+    auth._post = legacy_ok
+    check("老服务端 404 回退：/validate 204 → 未封",
+          auth.check_ban("http://x", "t", "c")["banned"] is False)
 finally:
     auth._post = orig_post
 
@@ -164,6 +181,44 @@ with tempfile.TemporaryDirectory() as ad:
     finally:
         app_mod.appdata_dir = orig_appdata
 
+
+print("== 封禁不拦登录（2026-12-23 口径）：登录成功 → 拉封禁状态 → 禁连服")
+with tempfile.TemporaryDirectory() as ad, tempfile.TemporaryDirectory() as gd:
+    os.makedirs(os.path.join(gd, "mods"))
+    open(os.path.join(gd, "mods", "cheat.jar"), "w").write("x")
+    os.makedirs(os.path.join(gd, "shaderpacks"))
+    orig = (app_mod.appdata_dir, app_mod.save_settings, auth.login, auth.save, auth.check_ban)
+    app_mod.appdata_dir = lambda: ad
+    app_mod.save_settings = lambda *a, **k: None
+    auth.login = lambda *a, **k: {"accessToken": "tok", "clientToken": "ct",
+                                  "selectedProfile": {"id": "a" * 32, "name": "banned1"}}
+    auth.check_ban = lambda *a, **k: {"banned": True, "body": {
+        "error": "COGCRAFT_BANNED", "banned": True, "kind": "account",
+        "reason": "使用作弊客户端", "level": "L3", "until": None,
+        "errorMessage": "您已被封禁"}}
+    try:
+        api = object.__new__(app_mod.Api)
+        api.settings = {"player_name": ""}
+        api.manifest = None
+        api.proc = None
+        api._log = lambda msg: None
+        api._auth_base = lambda: "https://x"
+        api._device_info = lambda: {}
+        api.refresh_tier = lambda force=False: "normal"
+        api.emit = lambda *a, **k: None
+        api.game_dir = lambda: gd
+        res = api.auth_login("banned1", "pw")
+        check("被封禁账号仍能登录成功（不再 403）", res.get("ok") is True, res)
+        check("登录态保留（state.logged_in 为真）",
+              (res.get("state") or {}).get("logged_in") is True, res.get("state"))
+        check("登录后已写入封禁标记（拉了一次 /ban/status）", api.ban_info() is not None)
+        check("封禁清理仍然执行（mods 删、shaderpacks 留）",
+              not os.path.exists(os.path.join(gd, "mods"))
+              and os.path.isdir(os.path.join(gd, "shaderpacks")))
+        r = api.launch()
+        check("登录态有、但启动/连服被拦", r.get("ok") is False and r.get("banned") is True, r)
+    finally:
+        (app_mod.appdata_dir, app_mod.save_settings, auth.login, auth.save, auth.check_ban) = orig
 
 print()
 if fails:

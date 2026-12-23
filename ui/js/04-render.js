@@ -223,30 +223,31 @@ function render(st){
   if (jm) jm.textContent = mem.mode_reason ? (mem.mode_label + ' · ' + mem.mode_reason) : '—';
 }
 
-// 封禁：复用现有整屏阻断层 showBanGate（08-wizard.js）——不另起一套 UI。
-// 有生效标记 → 主按钮置灰禁止启动 + 整屏处罚说明（同一 ban_id 只弹一次，不反复盖）。
+// 封禁（2026-12-23 口径）：不整屏挡界面 —— 登录态保留、账号面板/设置照常可用，
+// 只在主屏顶部挂提示条 + 主按钮置灰禁止启动。进服由服务端 /join、/hasJoined 拒。
 let _banExpiredShown = false;
-let _banGateFor = null;
 function renderBan(ban, expired){
+  const bar = $('banBar');
   if (ban){
     $('btnMain').disabled = true;
     $('btnMain').textContent = '账号已被封禁';
-    $('pText').textContent = '账号处于封禁期，无法进入游戏';
+    $('pText').textContent = '账号处于封禁期，无法连接服务器（仍可登录并管理账号）';
     $('pill').className = 'pill err';
     $('pill').textContent = '⛔ 已封禁';
     $('tbState').textContent = '已封禁';
-    const key = ban.ban_id || 'x';
-    if (typeof showBanGate === 'function' && _banGateFor !== key){
-      _banGateFor = key;
-      showBanGate({
-        error: ban.message || '您已被封禁，封禁期内无法进入游戏。',
-        reason: ban.reason, level: ban.level, until: ban.until || null,
-        wiped: ban.wiped
-      });
+    if (bar){
+      const parts = [];
+      if (ban.reason) parts.push('原因：' + ban.reason);
+      if (ban.level) parts.push('处罚等级：' + ban.level);
+      parts.push('解封时间：' + (ban.until ? new Date(ban.until).toLocaleString() : '永久'));
+      const w = ban.wiped;
+      if (w && w.files) parts.push('本机已清理 ' + w.files + ' 个文件（' + fmtBytes(w.bytes || 0) + '）');
+      $('banBarMeta').textContent = parts.join(' · ');
+      bar.hidden = false;
     }
     return;
   }
-  _banGateFor = null;
+  if (bar) bar.hidden = true;
   if (expired && !_banExpiredShown){
     _banExpiredShown = true;
     toast('封禁已到期：请点「开始准备」重新下载游戏资源');

@@ -85,6 +85,15 @@
       </div>
     </div>
 
+    <!-- 封禁提示条（非阻断，2026-12-23 口径）：封禁期内仍可登录/管理账号，
+         只禁止连接服务器；点击「开始准备」会被拦，进服还会被服务端握手拒 -->
+    <div class="banbar" id="banBar" hidden>
+      <div class="bbinfo">
+        <b>账号处于封禁期 · 无法连接服务器</b>
+        <span id="banBarMeta"></span>
+      </div>
+    </div>
+
     <div class="steps" id="steps"></div>
 
     <div class="prog">

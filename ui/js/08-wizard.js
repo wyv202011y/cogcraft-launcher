@@ -289,37 +289,6 @@ function bindAuthStep(){
   setTimeout(function(){ try { if (nameInp) nameInp.focus(); } catch (e) {} }, 80);
 }
 
-// 封禁是硬阻断：服务端已经拒了，这里用整屏遮罩把话说完，登录框不再让继续试。
-// 文案全部来自服务端/主进程，前端不拼中文，避免两边说法不一致。
-function showBanGate(r){
-  let g = $('banGate');
-  if (!g){
-    g = document.createElement('div');
-    g.id = 'banGate';
-    g.className = 'bangate';
-    g.innerHTML =
-      '<div class="bangate-card">' +
-        '<div class="bangate-ico">!</div>' +
-        '<div class="bangate-title">账号已被封禁</div>' +
-        '<div class="bangate-msg" id="banMsg"></div>' +
-        '<div class="bangate-meta" id="banMeta"></div>' +
-        '<button class="btn primary bangate-ok" id="banOk">我知道了</button>' +
-      '</div>';
-    document.body.appendChild(g);
-    g.querySelector('#banOk').onclick = function(){ g.classList.remove('on'); };
-  }
-  const msg = $('banMsg'), meta = $('banMeta');
-  msg.textContent = r.error || '';
-  const rows = [];
-  if (r.reason) rows.push('原因：' + r.reason);
-  if (r.level) rows.push('处罚等级：' + r.level);
-  rows.push('解封时间：' + (r.until ? new Date(r.until).toLocaleString() : '永久'));
-  const w = r.wiped;
-  if (w) rows.push('本机已清理：' + (w.files || 0) + ' 个文件（' + fmtBytes(w.bytes || 0) + '）');
-  meta.innerHTML = rows.map(function(t){ return '<div>' + esc(t) + '</div>'; }).join('');
-  g.classList.add('on');
-}
-
 function authSay(msg){
   const err = $('wAuthErr');
   if (!err) return;
@@ -350,8 +319,8 @@ async function submitAuth(){
   try{
     const r = isReg ? await api.auth_register(name, pwd) : await api.auth_login(name, pwd);
     if (!r || !r.ok){
-      if (r && r.banned){ showBanGate(r); }      // 封禁：整屏说明 + 资源已清
-      else { authSay((r && r.error) || '没成功，再试一次'); }
+      // 封禁不再拦登录（2026-12-23）：把服务端原话直接写在表单下面，不再弹整屏遮罩
+      authSay((r && r.error) || '没成功，再试一次');
       btn.disabled = false;
       btn.textContent = oldText;
       return false;

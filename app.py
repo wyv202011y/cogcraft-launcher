@@ -44,7 +44,7 @@ import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.16"
+VERSION = "1.2.17"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -1537,6 +1537,7 @@ class Api:
             save_settings(self.settings)
             self._log(f"[auth] 注册并登录成功: {reg.get('name')}")
             self._clear_foreign_ban(reg.get("name") or username)
+            self._ban_check_now()             # 封禁不拦登录：拉一次状态写标记（禁连服）
             self.refresh_tier(force=True)     # 新账号一律 normal，问一次不吃亏
             return {"ok": True, "state": self._auth_state()}
         except auth_mod.AuthError as e:
@@ -1662,14 +1663,24 @@ class Api:
         self._ban_watch_stop = threading.Event()
 
         def _loop():
-            while not self._ban_watch_stop.wait(banstate_mod.POLL_INTERVAL):
+            # 启动/登录后立刻问一次（不等第一个 60s），之后每 60s 一次
+            while not self._ban_watch_stop.is_set():
                 try:
                     self._ban_watch_tick()
                 except Exception as e:
                     self._log(f"[ban] 定时检查异常: {e}")
+                if self._ban_watch_stop.wait(banstate_mod.POLL_INTERVAL):
+                    break
 
         self._ban_watch_thread = threading.Thread(target=_loop, daemon=True, name="ban-watch")
         self._ban_watch_thread.start()
+
+    def _ban_check_now(self) -> None:
+        """登录/注册成功后立刻同步一次封禁状态（不等轮询），失败静默。"""
+        try:
+            self._ban_watch_tick()
+        except Exception as e:
+            self._log(f"[ban] 登录后同步封禁状态失败: {e}")
 
     def _ban_watch_tick(self) -> None:
         appdata = appdata_dir()
@@ -1703,6 +1714,7 @@ class Api:
             save_settings(self.settings)
             self._log(f"[auth] 登录成功: {rec.get('player_name')}")
             self._clear_foreign_ban(rec.get("player_name") or username)
+            self._ban_check_now()             # 封禁不拦登录：拉一次状态写标记（禁连服）
             # 登录后立刻问档位：测试模式能不能用由它决定。
             # 拉不到只写日志，绝不让登录失败。
             self.refresh_tier(force=True)

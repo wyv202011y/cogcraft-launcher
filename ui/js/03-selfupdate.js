@@ -87,8 +87,10 @@ function renderUpdate(u){
     if (su.phase === 'downloading' || su.phase === 'unpacking'){
       chip.hidden = false;
       chip.classList.add('busy');
-      const pct = Math.max(0, Math.min(100, Math.round((Number(su.pct) || 0) * 100)));
-      chip.textContent = (su.phase === 'unpacking' ? '⟳ 解包 ' : '↓ ') + pct + '%';
+      const pct = Math.max(0, Math.min(100, (Number(su.pct) || 0) * 100));
+      // 慢链路前几 MB 都不到 1%：<10% 时保留一位小数，别让人以为死机
+      const pctTxt = pct < 10 ? (Math.round(pct * 10) / 10) + '%' : Math.round(pct) + '%';
+      chip.textContent = (su.phase === 'unpacking' ? '⟳ 解包 ' : '↓ ') + pctTxt;
       chip.title = su.text || '正在准备更新';
       chip.onclick = null;
       return;

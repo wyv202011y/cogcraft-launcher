@@ -45,9 +45,9 @@ SITE_ROOT = "/www/wwwroot/www.cogcraft.top/client"   # 默认值，--site-root �
 # ghfast.top 1.5MB/s 且稳定、gh-proxy.com 主域名忽快忽慢（35KB/s ~ 537KB/s）。
 # 所以主用 cdn 子域，ghfast 第二层，hk 节点第三层，直连 GitHub 保底。
 PROXIES = [
-    "https://cdn.gh-proxy.com/",
-    "https://ghfast.top/",
-    "https://hk.gh-proxy.com/",
+    "https://hk.gh-proxy.com/",      # 2026-12-24 实测最快；客户端还会自己测速排一次序
+    "https://cdn.gh-proxy.com/",     # 缓存未命中时 TTFB 可到 100s+，别放第一
+    "https://ghfast.top/",           # 2026-12-24 DNS 解析失败，留着当备胎
 ]
 
 ASSETS = {

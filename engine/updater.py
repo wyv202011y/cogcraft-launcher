@@ -163,6 +163,43 @@ def sha256_of_file(path: str, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def rank_mirrors(urls: list[str], timeout: float = 6.0) -> list[str]:
+    """并行探首字节，快的排前面；探不到的排最后（保持原顺序）。
+
+    2026-12-24 真机：只按清单顺序试，第一条代理 TTFB >100s，界面干等「↓ 0%」。
+    探测各自限时 timeout，全都不通也不会卡住 —— 后面的下载循环照样挨个试。
+    """
+    import concurrent.futures as _cf
+    import net
+    futs = {}
+    ex = None
+    try:
+        ex = _cf.ThreadPoolExecutor(max_workers=max(1, min(4, len(urls))))
+        for u in urls:
+            futs[ex.submit(net.probe_first_byte, u, timeout)] = u
+        _cf.wait(list(futs.keys()), timeout=timeout + 1.0)
+    except Exception:
+        urls_out = urls
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
+        return urls_out
+    # 别等挂住的探测线程（with 语句会等它们超时，白搭 3-4 秒）
+    ex.shutdown(wait=False, cancel_futures=True)
+    lat = {}
+    for f, u in futs.items():
+        try:
+            lat[u] = f.result(timeout=0) if f.done() else None
+        except Exception:
+            lat[u] = None
+
+    def key(iu):
+        i, u = iu
+        l = lat.get(u)
+        return (0 if l is not None else 1, l if l is not None else 1e9, i)
+
+    return [u for _, u in sorted(enumerate(urls), key=key)]
+
+
 def download_pkg(pkg: dict, dest_dir: str, progress=None) -> str:
     """把更新包下到 dest_dir，校验 sha256 + 字节数，返回本地路径。
 
@@ -180,6 +217,11 @@ def download_pkg(pkg: dict, dest_dir: str, progress=None) -> str:
     urls = [u for u in (pkg.get("urls") or []) if u] or ([pkg.get("url")] if pkg.get("url") else [])
     if not urls:
         raise ValueError("更新包没有下载地址")
+    if len(urls) > 1:
+        # 先给镜像排个队：谁先吐字节谁先下（并行探测，最多等 6 秒）
+        if progress:
+            progress(0.0, "正在挑选最快的下载源…")
+        urls = rank_mirrors(urls)
     os.makedirs(dest_dir, exist_ok=True)
     name = os.path.basename(urls[0].split("?")[0]) or "update.zip"
     dest = os.path.join(dest_dir, name)
@@ -209,7 +251,7 @@ def download_pkg(pkg: dict, dest_dir: str, progress=None) -> str:
             last[1] = frac
             el = max(0.1, now - t0)
             rate = got[0] / el
-            progress(frac * 0.85,
+            progress(frac,
                      f"下载更新包 {got[0] / 1048576:.1f}/{want_size / 1048576:.1f} MB"
                      f" · {rate / 1048576:.1f} MB/s")
 
@@ -217,16 +259,16 @@ def download_pkg(pkg: dict, dest_dir: str, progress=None) -> str:
             if progress:
                 progress(0.0, f"开始下载更新包…{tag}" if len(urls) > 1 else "开始下载更新包…")
             # expect_size 必传：才有 .part 断点续传（断在 40/60 MB 时从 40 MB 接着要）。
-            # timeout 是单次读的超时：300 秒太长 —— 代理半死不活时界面要干等 5 分钟
-            # 才换下一个源，看着就像「卡在 0% 不动」。60 秒足够正常的慢链路。
-            net.download_to(url, dest, timeout=60.0, retries=2,
+            # timeout/chunk 都调小：代理半死不活时 25 秒没动静就换下一条，别干等 60 秒；
+            # 128KB 一块，慢链路下也能每 1~2 秒推一次进度（256KB 在 30KB/s 要 8 秒）。
+            net.download_to(url, dest, timeout=25.0, retries=2, chunk=1 << 17,
                             on_chunk=on_chunk, expect_size=(want_size or None))
             size = os.path.getsize(dest)
             if want_size and size != want_size:
                 raise ValueError(f"大小不符：期望 {want_size} 实际 {size}")
             if want_sha:
                 if progress:
-                    progress(0.9, "校验更新包…")
+                    progress(1.0, "校验更新包…")
                 got_sha = sha256_of_file(dest)
                 if got_sha != want_sha:
                     raise ValueError(f"校验失败：期望 {want_sha[:12]}… 实际 {got_sha[:12]}…")

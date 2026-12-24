@@ -1072,6 +1072,29 @@ def _head_ok(url: str, timeout: float = 20.0) -> tuple[bool, str]:
             return False, f"{type(e_head).__name__}: {e_head}"
 
 
+def probe_first_byte(url: str, timeout: float = 6.0, sample: int = 1 << 16) -> float | None:
+    """量「首个数据块到手」要多久（秒）；拿不到返回 None。
+
+    自更新有多条镜像时用它给候选排序：谁先吐字节谁先下。
+    坑（2026-12-24 真机）：代理缓存未命中时 TTFB 能到 100 秒以上，
+    只按清单顺序挨个试，界面就在「↓ 0%」上干等几分钟（1.2.18 真机反馈）。
+    这里只读 sample 字节就关连接，不下载整包。
+    """
+    try:
+        import urllib.request
+        prefer_ipv4()
+        t0 = time.time()
+        req = _req(url, timeout)
+        req.add_header("Range", f"bytes=0-{max(1, int(sample)) - 1}")
+        with urllib.request.urlopen(req, timeout=timeout, context=_tls_ctx()) as r:
+            b = r.read(sample)
+        if not b:
+            return None
+        return max(0.0, time.time() - t0)
+    except Exception:
+        return None
+
+
 def sha1_of_file(path: str, chunk: int = 1 << 20) -> str:
     """算文件的 sha1（清单里钉内容用的就是 sha1）。"""
     import hashlib

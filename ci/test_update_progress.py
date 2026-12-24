@@ -16,6 +16,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(HERE, "engine"))
@@ -54,6 +55,17 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
 
 
+class SlowH(H):
+    """模拟 TTFB 巨慢的代理（2026-12-24 实测 cdn.gh-proxy.com 首字节 100s+）。"""
+
+    def do_GET(self):
+        time.sleep(12)
+        try:
+            super().do_GET()
+        except Exception:
+            pass
+
+
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -88,6 +100,21 @@ def main():
     check("进度单调不减", all(b >= a for (a, _), (b, _) in zip(events, events[1:])), events[:6])
     check("最后一步是 1.0", events[-1][0] == 1.0, events[-1])
     check("文本带 MB 进度/速度", any("MB" in t for _, t in events), [t for _, t in events[:4]])
+
+    # 2026-12-24：候选里第一条是慢源（TTFB 12s）→ 必须靠并行测速绕开，而不是干等它
+    srv_slow = Server(("127.0.0.1", 0), SlowH)
+    threading.Thread(target=srv_slow.serve_forever, daemon=True).start()
+    slow_url = "http://127.0.0.1:%d/update.zip" % srv_slow.server_address[1]
+    tmp2 = tempfile.mkdtemp(prefix="updrank_")
+    events2 = []
+    t_probe = time.time()
+    pkg2 = {"url": slow_url, "urls": [slow_url, base + "/update.zip"],
+            "size": len(PAYLOAD), "sha256": SHA}
+    out2 = updater.download_pkg(pkg2, tmp2, progress=lambda p, t: events2.append((float(p), str(t))))
+    dt = time.time() - t_probe
+    check("慢源排第一也能绕开（不干等 12 秒）", dt < 10.5 and os.path.getsize(out2) == len(PAYLOAD), round(dt, 2))
+    check("排序阶段有提示「挑选最快的下载源」", any("挑选" in t for _, t in events2), events2[:2])
+    srv_slow.shutdown()
 
     srv.shutdown()
     print()

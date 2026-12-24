@@ -107,12 +107,18 @@ jobs:
           HK2_USER: ${{ secrets.HK2_USER }}
           HK2_KEY: /home/runner/.ssh/deploy_key
         run: |
-          # 更新说明直接用上一个 tag 以来的提交标题 —— 提交信息本来就是写给玩家看的
-          PREV=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-          if [ -n "$PREV" ]; then
-            NOTES=$(git log --pretty=format:%s "$PREV"..HEAD | grep -v '^$' | head -8 | paste -sd'|' -)
+          # 更新说明：优先 release_notes/<tag>.txt（玩家口径，一行一条）；没这个文件才退回
+          # 「上一个 tag 以来的提交标题」——所以提交标题也要老老实实写成玩家能看的。
+          NOTES_FILE="release_notes/${GITHUB_REF_NAME}.txt"
+          if [ -f "$NOTES_FILE" ]; then
+            NOTES=$(grep -v '^[[:space:]]*$' "$NOTES_FILE" | paste -sd'|' -)
           else
-            NOTES=$(git log --pretty=format:%s -8 HEAD | paste -sd'|' -)
+            PREV=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+            if [ -n "$PREV" ]; then
+              NOTES=$(git log --pretty=format:%s "$PREV"..HEAD | grep -v '^$' | head -8 | paste -sd'|' -)
+            else
+              NOTES=$(git log --pretty=format:%s -8 HEAD | paste -sd'|' -)
+            fi
           fi
           echo "更新说明：$NOTES"
           python3 ci/deploy_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" --notes "$NOTES"

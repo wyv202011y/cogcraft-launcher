@@ -41,11 +41,12 @@ import banstate as banstate_mod  # noqa: E402
 import delstate as delstate_mod  # noqa: E402
 import crash as crash_mod  # noqa: E402
 import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，见该文件顶部
+import singleinstance as singleinstance_mod  # noqa: E402  # 单实例锁：Windows 双开会抢 WebView2 用户目录
 
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.19"
+VERSION = "1.2.20"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -413,13 +414,35 @@ class Api:
             self._log("error: %s" % ((payload or {}).get("text") or ""))
         if not self.win:
             return
-        try:
-            data = json.dumps(payload, ensure_ascii=False)
-            self.win.evaluate_js(
-                f"window.__onEvent && window.__onEvent({json.dumps(kind)}, {data})")
-        except Exception as e:
-            # macOS 上后台线程调用 evaluate_js 会抛错（界面已改走轮询，功能不受影响）
-            self._log("evaluate_js 推送失败（轮询兜底）: %s" % e)
+        data = json.dumps(payload, ensure_ascii=False)
+        self._js_eval(f"window.__onEvent && window.__onEvent({json.dumps(kind)}, {data})")
+
+    def _js_eval(self, code: str, timeout: float = 4.0) -> bool:
+        """后台线程往界面推东西，但**绝不允许无限等 UI 线程**。
+
+        pywebview 的 evaluate_js 内部是 Control.Invoke + semaphore.acquire()，
+        没有超时：UI 线程一忙，调用线程就永远吊在那儿（Windows 上还会连带把
+        「桥接返回结果」那条路堵死）。事件本身已经写进 self.progress，前端 300ms
+        轮询照样拿得到，所以超时只是记一行日志，不影响功能。
+        """
+        if not self.win:
+            return False
+        ok = {"v": False}
+
+        def _work():
+            try:
+                self.win.evaluate_js(code)
+                ok["v"] = True
+            except Exception as e:
+                self._log("evaluate_js 推送失败（轮询兜底）: %s" % e)
+
+        t = threading.Thread(target=_work, daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            self._log("[emit] 界面 %.1fs 没响应，事件改走轮询：%s" % (timeout, code[:90]))
+            return False
+        return ok["v"]
 
     # ── 界面主题：由系统外观决定（13-theme.js 会定时回来问，用户改完设置不用重启）──
     def get_theme(self) -> dict:
@@ -441,7 +464,7 @@ class Api:
             java = find_java(self.settings)
         except Exception:
             java = None
-        self.hw = hardware.detect(java, data_dir=self.game_dir())
+        self.hw = self._detect_hardware_cached(java)
         self._refresh_manifest_sync()
         # 这里才拿到清单（认证服地址来自清单 auth.api），所以补昵称必须排在它后面。
         # 丢后台：拉不到只是名字补不上，不许拖慢首屏。
@@ -458,6 +481,58 @@ class Api:
         # 所以必须放在界面真正起来之后写，不能放进程启动那一瞬间。
         selfupdate_mod.write_start_marker(userdata_dir(), VERSION)
         return self.state()
+
+    @staticmethod
+    def _hw_fingerprint() -> str:
+        """硬件粗指纹：CPU 名字 + 核心数 + 物理内存（按 256MB 取整）。
+
+        三个都没变就认为「还是这台机器」，缓存值得用；换了任何一项就重探。
+        """
+        try:
+            import platform as _pf
+            name = (_pf.processor() or _pf.machine() or "").strip().lower()
+        except Exception:
+            name = ""
+        try:
+            cores = os.cpu_count() or 0
+        except Exception:
+            cores = 0
+        try:
+            ram = hardware.total_memory_mb()[0] or 0
+        except Exception:
+            ram = 0
+        return f"{name}|{cores}|{int(ram) // 256}"
+
+    def _detect_hardware_cached(self, java: str | None):
+        """硬件探测结果缓存 12 小时（换配件自动失效）。
+
+        为什么缓存：Windows 上 detect() 要起 PowerShell / 查 WMI / 读注册表，
+        冷机几秒到十几秒，而它是 bootstrap 的第一件事 —— 玩家看到的就是
+        「检查中」一直不动。剩余空间这种会变的值每次现算，不跟着缓存走。
+        """
+        fp = self._hw_fingerprint()
+        c = self.settings.get("hw_cache") or {}
+        try:
+            fresh = bool(c.get("data")) and c.get("fp") == fp \
+                and (time.time() - float(c.get("at") or 0)) < 12 * 3600
+        except Exception:
+            fresh = False
+        if fresh:
+            hw = dict(c["data"])
+            try:
+                disk = dict(hw.get("disk") or {})
+                disk["free_mb"] = hardware._free_mb(self.game_dir())
+                hw["disk"] = disk
+            except Exception:
+                pass
+            return hw
+        hw = hardware.detect(java, data_dir=self.game_dir())
+        try:
+            self.settings["hw_cache"] = {"fp": fp, "at": time.time(), "data": hw}
+            save_settings(self.settings)
+        except Exception as e:
+            self._log(f"[hw] 硬件缓存写盘失败: {e}")
+        return hw
 
     def _refresh_manifest_sync(self):
         try:
@@ -1881,6 +1956,83 @@ class Api:
             return {"ok": False, "error": "查询绑定状态失败。"}
 
     # ── 资源位置：Windows 可自定义，macOS 保持老的固定位置 ──
+    def _ui_form(self):
+        """拿到 pywebview(winforms) 的窗口对象；拿不到返回 None。"""
+        try:
+            import webview.platforms.winforms as _wf
+            return _wf.BrowserView.instances.get(getattr(self.win, "uid", ""))
+        except Exception:
+            return None
+
+    def _run_on_window_thread(self, fn, timeout: float = 600.0):
+        """把一段必须跑在窗口线程上的代码丢过去，同步等结果。
+
+        为什么必须：WinForms 的通用对话框要 STA + 消息泵，而 pywebview 的
+        JS→Python 桥是在**独立线程**里跑我们这些方法的。从桥线程直接
+        create_file_dialog，pywebview 内部 try/except 之后返回 None ——
+        界面上就是「点了更改存储位置，什么都没发生」。这就是那个 bug 的根因。
+        """
+        box: dict = {}
+
+        def _wrapped():
+            try:
+                box["v"] = fn()
+            except BaseException as e:      # noqa: BLE001 —— 原样带回上层
+                box["e"] = e
+
+        form = self._ui_form()
+        if form is None:
+            _wrapped()
+            return box.get("v"), box.get("e")
+        try:
+            import clr  # noqa: F401  —— 保证 pythonnet 已加载
+            from System import Action
+            done = threading.Event()
+
+            def _run():
+                try:
+                    _wrapped()
+                finally:
+                    done.set()
+
+            form.Invoke(Action(_run))
+            done.wait(timeout)
+            if not done.is_set():
+                return None, RuntimeError("窗口线程没在超时内回应")
+            return box.get("v"), box.get("e")
+        except Exception as e:
+            # 路由失败就别硬等，交给调用方的兜底方案
+            return None, e
+
+    @staticmethod
+    def _tk_pick_dir(start: str = "") -> str:
+        """不依赖 pywebview 的兜底目录框（tkinter）。
+
+        只在「窗口线程路由失败」时用。Tk 允许在自己的线程里建根窗口，
+        askdirectory 会另开原生对话框，不跟 STA 打架。
+        """
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        try:
+            picked = filedialog.askdirectory(
+                parent=root,
+                initialdir=start if os.path.isdir(start) else None,
+                mustexist=True,
+                title="选择 cogcraft 资源目录")
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        return picked or ""
+
     def choose_game_dir(self) -> dict:
         """弹系统目录选择框，只返回选择结果，不改任何设置。"""
         if sys.platform != "win32":
@@ -1897,13 +2049,24 @@ class Api:
             dlg = getattr(getattr(_wv, "FileDialog", None), "FOLDER", None)
         if dlg is None:
             return {"error": "当前 pywebview 版本不支持选目录"}
-        try:
-            start = os.path.dirname(self.game_dir())
-            # 初始目录必须是真实存在的，否则 pywebview 会把对话框开到「我的电脑」
-            picked = self.win.create_file_dialog(
-                dlg, directory=start if os.path.isdir(start) else "")
-        except Exception as e:
-            return {"error": f"打不开目录选择框：{e}"}
+
+        start = os.path.dirname(self.game_dir())
+        # 初始目录必须是真实存在的，否则 pywebview 会把对话框开到「我的电脑」
+        start = start if os.path.isdir(start) else ""
+
+        picked, err = self._run_on_window_thread(
+            lambda: self.win.create_file_dialog(dlg, directory=start))
+        if err is not None or picked is None:
+            # 先记下来，再用 tkinter 兜底 —— 两条路都断了才报错给玩家
+            self._log("[gamedir] pywebview 目录框失败，改用 tkinter：%r" % (err,))
+            try:
+                alt = self._tk_pick_dir(start)
+                if alt:
+                    return {"dir": str(alt)}
+                if alt == "":
+                    return {"cancel": True}
+            except Exception as e2:
+                return {"error": f"打不开目录选择框：{err or e2}"}
         if not picked:
             return {"cancel": True}
         first = picked[0] if isinstance(picked, (list, tuple)) else picked
@@ -2378,6 +2541,14 @@ def main():
     # 系统这时要求退出（注销/关机/被 kill）同样得立刻响应。
     shutdown_mod.install_signals()
 
+    # 单实例：Windows 上双击两次 exe 会起两个进程，两个 WebView2 抢同一个用户数据
+    # 目录（WebView2 对它独占），第二个必然白屏 / (未响应) / 桥接不注入 —— 这是
+    # 「Win 上经常打不开」最常见的一种。已经有一个在跑就把老窗口拉到前台，自己退出。
+    if not singleinstance_mod.acquire():
+        singleinstance_mod.focus_existing(APP_NAME)
+        print("cogcraft 已经在运行，已把窗口切到前台", file=sys.stderr)
+        return
+
     # 先救数据、再谈清理：老版更新脚本（≤1.2.12）以为数据在 Contents/Resources/data，
     # 实际在 Contents/Frameworks/data，换包时没搬走。数据还躺在 .cogcraft-old 备份里，
     # 而下面的 cleanup_leftovers() 会删掉备份 —— 必须赶在它之前搬回来。
@@ -2407,14 +2578,17 @@ def main():
         )
     except Exception:
         pass
-    # 上一轮自更新留下的残局：没装成的下载包、没删掉的旧版本备份，启动时清掉。
-    # （新版起得来，脚本本该自己删备份；进程被强杀之类的意外会留下垃圾）
-    try:
-        gone = selfupdate_mod.cleanup_leftovers()
-        if gone:
-            api._log("[selfupdate] 清理上次更新的残留: " + "; ".join(gone))
-    except Exception as e:
-        api._log(f"[selfupdate] 清理残留失败（不影响使用）: {e}")
+    # 上一轮自更新留下的残局：没装成的下载包、没删掉的旧版本备份（可能几 GB）。
+    # 丢后台：这一步在玩家机器上跟首屏争磁盘，曾把窗口拖成（未响应）。
+    def _cleanup_leftovers():
+        try:
+            gone = selfupdate_mod.cleanup_leftovers()
+            if gone:
+                api._log("[selfupdate] 清理上次更新的残留: " + "; ".join(gone))
+        except Exception as e:
+            api._log(f"[selfupdate] 清理残留失败（不影响使用）: {e}")
+
+    api._run_bg(_cleanup_leftovers)
     if mig:
         api._log(f"[migrate] {mig} → 数据目录 {appdata_dir()}")
     if rescued:

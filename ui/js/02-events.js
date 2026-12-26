@@ -40,6 +40,9 @@ function handleEvent(kind, data){
     // 后端每分钟查到的封禁（或登录/启动时 403）：立即展示处罚信息并封死按钮
     toast('账号已被封禁');
     try { api.state().then(render).catch(() => {}); } catch (e) {}
+  } else if (kind === 'state') {
+    // 后端补算了重度数据（硬件 / 清单 / 文件校验）后主动推一版完整 state
+    if (data && data.settings) { try { render(data); } catch (e) {} }
   } else if (kind === 'ban_cleared') {
     toast('封禁已解除');
     try { api.state().then(render).catch(() => {}); } catch (e) {}

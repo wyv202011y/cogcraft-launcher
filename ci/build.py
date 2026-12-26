@@ -143,6 +143,9 @@ def main() -> None:
     elif sys.platform == "win32":
         args += ["--hidden-import", "webview.platforms.winforms",
                  "--hidden-import", "clr",
+                 # 改资源位置的兜底目录框用 tkinter（函数内 import，静态扫不到）
+                 "--hidden-import", "tkinter",
+                 "--hidden-import", "tkinter.filedialog",
                  "--collect-all", "webview"]
     else:
         # Linux 不发布（2026-11-24 定）。Linux 没有系统级 webview，只有两条路：

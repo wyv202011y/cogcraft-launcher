@@ -34,7 +34,9 @@ async function startInstall(){
 // 以前是等 20 秒直接报红让玩家「重启应用」——慢机器、杀毒软件扫 exe、WebView2 冷启动
 // 都可能超过 20 秒，等于把马上就能好的机器判死，还什么线索都没留下。
 function showBridgeFail(){
-  $('pText').textContent = '启动器后端没有响应（桥接未就绪）';
+  $('pText').textContent = '启动器后端没有响应（桥接未就绪）'
+    + ' —— 先看看是不是开了两个 cogcraft 窗口，全关掉再打开一次；'
+    + '还不行把下面的诊断信息发给管理员';
   setBar('error');
   const pill = $('pill');
   if (pill) pill.textContent = '后端未就绪';
@@ -76,16 +78,28 @@ function showBridgeFail(){
     // 先等后端桥接把方法挂上（macOS 上桥分两步注入，只等对象存在不够）。
     // 边等边报进度，最长 90 秒：真挂上了就接着走，不打断。
     // 浏览器/mock 预览模式不必等（等就是白等 90 秒，截图也一起变慢）
-    const ms = await waitBridge(MOCK_API ? 0 : 90000, function(el){
-      if (el > 8000 && el < 30000) $('pText').textContent = '后端还在启动，稍等一会儿…';
-      else if (el >= 30000 && el < 60000) $('pText').textContent = '还在等后端响应（第一次启动会慢一些）';
-      else if (el >= 60000) $('pText').textContent = '快好了，再等几秒…';
+    const ms = await waitBridge(MOCK_API ? 0 : 60000, function(el){
+      if (el > 6000 && el < 20000) $('pText').textContent = '后端还在启动，稍等一会儿…';
+      else if (el >= 20000 && el < 45000) $('pText').textContent = '还在等后端挂接界面接口（第一次启动会慢一些）';
+      else if (el >= 45000) $('pText').textContent = '快好了，再等几秒…';
     });
     window.__bridgeMs = ms;
     if (ms < 0 && !MOCK_API){
+      // 一次自动重载：WebView2 冷启动、杀软扫 exe 都会把注入拖慢，重载往往就通了。
+      // 用 sessionStorage 只自动试一次，避免无限刷新。
+      let tried = 0;
+      try { tried = Number(sessionStorage.getItem('__bridgeReload') || 0); } catch (_){}
+      if (tried < 1){
+        try { sessionStorage.setItem('__bridgeReload', String(tried + 1)); } catch (_){}
+        $('pText').textContent = '后端没及时挂上，正在重新加载界面…';
+        setBar('indet');
+        setTimeout(function(){ location.reload(); }, 800);
+        return;
+      }
       showBridgeFail();
       return;
     }
+    try { sessionStorage.removeItem('__bridgeReload'); } catch (_){}
     const st = await api.bootstrap();
     render(st);
     resetSteps();

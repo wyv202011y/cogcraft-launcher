@@ -68,12 +68,12 @@ class PipelineError(Exception):
 _PROBE_BYTES = 256 * 1024     # 每个源采 256 KB 就够判断量级
 _PROBE_MAX_SEC = 5.0          # 单个源最多等 5 秒，避免测速本身变成等待
 _SPLIT_MIN = 4 << 20          # 小于 4MB 不拆块：握手开销大于收益
-_SPLIT_CONN_BUDGET = 64       # 分块总连接预算，别把玩家家用路由器打爆
+_SPLIT_CONN_BUDGET = 16       # 分块总连接预算；绿站按 IP 限流，超过 16 条反而被压速
 # 自适应并发：起点给窄一点的 16（链路差的玩家不至于一上来就被自己打死），
 # 然后按实测吞吐自己往上爬，最多 72 条同时在飞（家用 NAT 还能接受）。
 # 见 net.AdaptiveLimiter —— 单连接被限速的 CDN（modrinth 等）会一路爬到 cap，
 # 总带宽封顶的源会停在某个中间值，都不用我们猜。
-_CONN_START, _CONN_CAP, _CONN_FLOOR = 16, 72, 6
+_CONN_START, _CONN_CAP, _CONN_FLOOR = 8, 16, 4
 
 
 class _ProbeDone(Exception):
@@ -858,7 +858,7 @@ class Pipeline:
         # 所以这里给足（64/6），不会再出现「线程抢坑、坑又不敢开」的两头空转。
         try:
             if ext:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
                     list(ex.map(one, ext))
             if own:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:

@@ -202,7 +202,7 @@ class AdaptiveLimiter:
     「为什么这次装了 12 分钟」全靠这几行才能事后解释。
     """
 
-    def __init__(self, start: int = 16, cap: int = 64, floor: int = 6,
+    def __init__(self, start: int = 8, cap: int = 16, floor: int = 4,
                  step: int = 8, window: float = 2.5, gain: float = 0.15,
                  on_tune=None):
         self._cv = threading.Condition()

@@ -3,12 +3,37 @@
 
 'use strict';
 
-$('btnMain').onclick = async () => {
+// 主按钮：**所有**状态都只指向这一个函数。
+// 以前 09-bench-install.js 在「桥接没就绪 / 初始化失败」时把 btnMain.onclick 改成了
+// location.reload()，之后就算恢复正常、界面显示「已就绪」，点「进入游戏」也只是刷新页面
+// ——看着像按钮坏了（2026-12-30 反馈「提示完成但启动按钮不好使」）。
+async function mainClick(){
   if (busy) return;
   if (!ready) { startInstall(); return; }
-  const r = await api.launch();
-  if (r && r.ok === false) { toast(r.error); } else { startPolling(); }
-};
+  // 点一下先锁住，避免连点重复拉起游戏；真出错了下面会解锁并说明原因
+  $('btnMain').disabled = true;
+  try {
+    const r = await api.launch();
+    if (r && r.ok === false){
+      busy = false;
+      $('btnMain').disabled = false;
+      $('btnMain').textContent = '进入游戏';
+      $('pText').textContent = r.error || '启动失败';
+      setBar('error');
+      toast(r.error || '启动失败');
+    } else {
+      startPolling();
+    }
+  } catch (e) {
+    busy = false;
+    $('btnMain').disabled = false;
+    $('btnMain').textContent = '进入游戏';
+    $('pText').textContent = '启动失败：' + ((e && e.message) || e);
+    setBar('error');
+    toast('启动失败：' + ((e && e.message) || e));
+  }
+}
+$('btnMain').onclick = mainClick;
 
 // 覆盖层（设置 / 账号）互斥：任何时刻只该有一个开着。
 // 以前两个面板各有各的开关，设置开着时点账号胶囊，账号面板只是垫在下面一层

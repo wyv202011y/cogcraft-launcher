@@ -84,6 +84,10 @@ function render(st){
   // 不清就会带着旧版本进服，服端只回一句「连接已丢失」，看不出是模组版本不对。
   const needClean = (pending.removed || 0) > 0;
   busy = false;
+  // 主按钮永远回到同一个处理函数（见 05-ui-bind.js 的 mainClick）：
+  // 桥接失败/初始化失败那两条路曾经把 onclick 改成 location.reload()，之后再也回不去，
+  // 表现就是「界面已就绪，点进入游戏没反应」。每次重画都重新绑一次，堵死这个坑。
+  if (typeof mainClick === 'function') $('btnMain').onclick = mainClick;
   if (pending.files > 0 || needLoader || needClean) {
     ready = false;
     $('btnMain').textContent = pending.files > 0

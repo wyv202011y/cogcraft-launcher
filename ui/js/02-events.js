@@ -14,6 +14,17 @@ function handleEvent(kind, data){
         el.querySelector('.ms').textContent = '';
       });
       setTimeout(() => document.getElementById('app').classList.remove('busy'), 900);
+      // busy 是 setProgress() 每帧都置 true 的，收尾时不清就会一直卡住主按钮
+      // （点「进入游戏」直接被 `if (busy) return` 吞掉，看着像按钮坏了）。
+      // 这里直接重取一次 state 重画：按钮回到「进入游戏」、pending 归零。
+      busy = false;
+      if (!$('btnMain').disabled) $('btnMain').disabled = false;
+      (async function(){
+        try {
+          const st = await api.state();
+          if (st) render(st);
+        } catch (e) {}
+      })();
     } else {
       updateSteps(data.step, data.pct, data.text);
     }

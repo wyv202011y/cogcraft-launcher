@@ -26,6 +26,11 @@ async function startInstall(){
   busy = true;
   $('btnMain').disabled = true;
   $('btnMain').textContent = '准备中';
+  // 重试时把上一次失败留下的红角标清掉：进度事件只刷步骤行，
+  // 不清的话整轮下载都挂着「❌ 失败」（2026-12-29 截图，实际在正常下载）。
+  $('pill').className = 'pill';
+  $('pill').textContent = '准备中';
+  $('tbState').textContent = '准备中';
   setBar('indet');
   startPolling();
 }

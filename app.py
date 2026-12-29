@@ -40,13 +40,14 @@ import banwipe as banwipe_mod  # noqa: E402
 import banstate as banstate_mod  # noqa: E402
 import delstate as delstate_mod  # noqa: E402
 import crash as crash_mod  # noqa: E402
+import bundle as bundle_mod  # noqa: E402  # 资源包：导出/导入（QQ 群文件分发，跳过外链下载）
 import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，见该文件顶部
 import singleinstance as singleinstance_mod  # noqa: E402  # 单实例锁：Windows 双开会抢 WebView2 用户目录
 
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.23"
+VERSION = "1.2.24"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -1504,6 +1505,92 @@ class Api:
             return {"error": f"写不进去：{e}"}
         self._log(f"[crash] 崩溃日志已另存：{path}")
         return {"ok": True, "path": path, "name": os.path.basename(path)}
+
+    # ── 资源包（QQ 群文件分发用）：把当前变体的客户端文件打一个 zip / 反过来导入 ──
+    def _bundle_variant_id(self) -> str:
+        try:
+            return self.resolve_variant_id()
+        except Exception:
+            return ""
+
+    def export_resource_pack(self) -> dict:
+        """管理端：把已同步好的客户端目录按当前变体打成资源包 zip，存到选的位置。
+
+        包里只带清单里该变体的文件（不带玩家私货），每个文件校验 sha1 后才打进去。
+        """
+        vid = self._bundle_variant_id()
+        if not vid:
+            return {"error": "还没拿到清单，稍后再试"}
+        try:
+            import webview as _wv
+        except Exception as e:
+            return {"error": f"没有可用的保存对话框：{e}"}
+        dlg = getattr(_wv, "SAVE_DIALOG", None)
+        if dlg is None:
+            dlg = getattr(getattr(_wv, "FileDialog", None), "SAVE", None)
+        if dlg is None:
+            return {"error": "当前 pywebview 版本不支持保存对话框"}
+        if not self.win:
+            return {"error": "窗口还没准备好，稍后再试"}
+        home = os.path.expanduser("~")
+        desk = os.path.join(home, "Desktop")
+        fname = f"cogcraft-资源包-{vid}-{time.strftime('%Y%m%d')}.zip"
+        try:
+            picked = self.win.create_file_dialog(
+                dlg, directory=desk if os.path.isdir(desk) else home,
+                save_filename=fname)
+        except Exception as e:
+            return {"error": f"打不开保存对话框：{e}"}
+        if not picked:
+            return {"cancel": True}
+        path = str(picked[0] if isinstance(picked, (list, tuple)) else picked)
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        res = bundle_mod.export_bundle(self.game_dir(), self.effective_manifest() or {},
+                                       vid, path)
+        if res.get("ok"):
+            self._log(f"[bundle] 资源包已导出：{path}（{res.get('files')} 个文件，"
+                      f"{res.get('bytes')} 字节）")
+        else:
+            self._log(f"[bundle] 导出失败：{res.get('error')}")
+        return res
+
+    def import_resource_pack(self) -> dict:
+        """玩家侧：选一个资源包 zip，按 bundle.json 校验后解到客户端目录。
+
+        只校验 sha1 相符才落盘；之后照常同步，只会补缺的那几个文件。
+        """
+        try:
+            import webview as _wv
+        except Exception as e:
+            return {"error": f"没有可用的打开对话框：{e}"}
+        dlg = getattr(_wv, "OPEN_DIALOG", None)
+        if dlg is None:
+            dlg = getattr(getattr(_wv, "FileDialog", None), "OPEN", None)
+        if dlg is None:
+            return {"error": "当前 pywebview 版本不支持打开对话框"}
+        if not self.win:
+            return {"error": "窗口还没准备好，稍后再试"}
+        home = os.path.expanduser("~")
+        want_dir = os.path.join(home, "Downloads")
+        try:
+            picked = self.win.create_file_dialog(
+                dlg, directory=want_dir if os.path.isdir(want_dir) else home,
+                allow_multiple=False,
+                file_types=("资源包 (*.zip)", "所有文件 (*.*)"))
+        except Exception as e:
+            return {"error": f"打不开选择对话框：{e}"}
+        if not picked:
+            return {"cancel": True}
+        path = str(picked[0] if isinstance(picked, (list, tuple)) else picked)
+        res = bundle_mod.import_bundle(path, self.game_dir())
+        if res.get("ok"):
+            self._clear_filecache()
+            self._log(f"[bundle] 资源包已导入 {path}：写入 {res.get('applied')} 个，"
+                      f"已有跳过 {res.get('skipped')} 个，失败 {res.get('failed_count')} 个")
+        else:
+            self._log(f"[bundle] 导入失败：{res.get('error')}")
+        return res
 
     def reveal_file(self, path: str) -> dict:
         """在系统文件管理器里定位文件（macOS open -R / Windows explorer /select）。"""

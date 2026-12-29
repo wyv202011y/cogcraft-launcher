@@ -237,7 +237,11 @@ function renderWizard(){
         '<div class="rw"><span class="k">游戏内存</span><span class="v">' +
           fmtRam(memMb) + '</span></div>' +
         '<div class="rw"><span class="k">需要下载</span><span class="v">' +
-          (pend.files || 0) + ' 个文件 <em>' + fmtBytes(pend.bytes || 0) + '</em></span></div>' +
+          (pend.files || 0) + ' 个文件 <em>' + fmtBytes(pend.bytes || 0) + '</em></span>' +
+          // 有群文件里的人下好的资源包？在这里导入就能跳过这一大堆下载
+          '<button class="btn sub qqmini" id="wBundleImport" ' +
+          'style="margin-left:auto;flex:none;align-self:center">导入资源包…</button>' +
+          '</div>' +
         '<div class="rw"><span class="k">安装到</span><span class="v mono" ' +
           'style="font-size:11px;color:var(--t-soft);word-break:break-all">' +
           esc(st.game_dir || (st.settings || {}).game_dir || '—') +
@@ -256,6 +260,7 @@ function renderWizard(){
       '<div class="wsub" style="margin-top:18px;font-size:11.5px;color:var(--t-dim)">' +
         '点「开始安装」就可以去忙别的了，装完会自动打开游戏。</div>';
     bindGameDirStep();
+    bindBundleStep();
   }
 }
 
@@ -282,6 +287,33 @@ function bindGameDirStep(){
     } finally {
       b.disabled = false;
       b.textContent = '更改…';
+    }
+  };
+}
+
+// 确认页的「导入资源包…」：选一个 zip → 按包内清单校验解到客户端目录 →
+// 重取 state 重画（「需要下载」的数字会掉下来）。
+function bindBundleStep(){
+  const b = $('wBundleImport');
+  if (!b) return;
+  b.onclick = async function(){
+    b.disabled = true;
+    try {
+      const r = await api.import_resource_pack();
+      if (r && r.cancel) return;
+      if (!r || r.error){ toast((r && r.error) || '导入失败'); return; }
+      let m = '资源包已导入：' + (r.applied || 0) + ' 个文件';
+      if (r.skipped) m += '，已有 ' + r.skipped + ' 个';
+      if (r.failed_count) m += '，' + r.failed_count + ' 个校验不对';
+      toast(m);
+      S = await api.state();
+      render(S);
+      renderWizard();
+    } catch (e){
+      toast('导入失败：' + ((e && e.message) || e));
+    } finally {
+      const b2 = $('wBundleImport');
+      if (b2) b2.disabled = false;
     }
   };
 }

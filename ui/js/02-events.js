@@ -219,3 +219,38 @@ document.addEventListener('DOMContentLoaded', function(){
     _warnOpenId = 0;   // 回执失败时下一轮会重新弹
   });
 });
+
+// ── 资源包（设置页）：导入 / 导出 ──
+// 导出给管理员用（把当前已同步好的客户端打成一个 zip 丢 QQ 群文件）；
+// 玩家拿到那个 zip 点「导入资源包」直接解到客户端目录，之后同步只剩增量。
+async function bundleImport(){
+  const b = $('btnBundleImport'); if (b) b.disabled = true;
+  try {
+    const r = await api.import_resource_pack();
+    if (r && r.cancel) return;
+    if (!r || r.error){ toast((r && r.error) || '导入失败'); return; }
+    let m = '资源包已导入：写入 ' + (r.applied || 0) + ' 个';
+    if (r.skipped) m += '，已有 ' + r.skipped + ' 个';
+    if (r.failed_count) m += '，' + r.failed_count + ' 个校验失败';
+    toast(m);
+    try { render(await api.state()); } catch (e) {}
+  } catch (e){
+    toast('导入失败：' + ((e && e.message) || e));
+  } finally { if (b) b.disabled = false; }
+}
+async function bundleExport(){
+  const b = $('btnBundleExport'); if (b) b.disabled = true;
+  try {
+    const r = await api.export_resource_pack();
+    if (r && r.cancel) return;
+    if (!r || r.error){ toast((r && r.error) || '导出失败'); return; }
+    toast('资源包已导出：' + (r.name || '') + '（' + (r.files || 0) + ' 个文件）');
+  } catch (e){
+    toast('导出失败：' + ((e && e.message) || e));
+  } finally { if (b) b.disabled = false; }
+}
+document.addEventListener('DOMContentLoaded', function(){
+  const im = $('btnBundleImport'), ex = $('btnBundleExport');
+  if (im) im.onclick = bundleImport;
+  if (ex) ex.onclick = bundleExport;
+});

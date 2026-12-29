@@ -239,17 +239,51 @@ function renderWizard(){
         '<div class="rw"><span class="k">需要下载</span><span class="v">' +
           (pend.files || 0) + ' 个文件 <em>' + fmtBytes(pend.bytes || 0) + '</em></span></div>' +
         '<div class="rw"><span class="k">安装到</span><span class="v mono" ' +
-          'style="font-size:11px;color:var(--t-soft)">' +
-          (((st.settings || {}).game_dir) || '—') +
+          'style="font-size:11px;color:var(--t-soft);word-break:break-all">' +
+          esc(st.game_dir || (st.settings || {}).game_dir || '—') +
           (st.data_in_app
             ? '<br><em style="font-size:10.5px;color:var(--t-dim)">都在 cogcraft.app 内部，' +
               '删掉 app 会一起清空</em>'
             : '') +
-          '</span></div>' +
+          '</span>' +
+          // 安装位置在这一页就能改（只有 Windows 有这能力，后端 can_choose_dir 说了算）
+          (st.can_choose_dir
+            ? '<button class="btn sub qqmini" id="wGameDirBtn" ' +
+              'style="margin-left:auto;flex:none;align-self:center">更改…</button>'
+            : '') +
+          '</div>' +
       '</div>' +
       '<div class="wsub" style="margin-top:18px;font-size:11.5px;color:var(--t-dim)">' +
         '点「开始安装」就可以去忙别的了，装完会自动打开游戏。</div>';
+    bindGameDirStep();
   }
+}
+
+// 确认页的「更改…」：和设置面板里那个按钮走同一对接口（选目录 → set_game_dir）。
+// 换完目录「需要下载」的数字会变，所以重取 state 后整页重画。
+function bindGameDirStep(){
+  const b = $('wGameDirBtn');
+  if (!b) return;
+  b.onclick = async function(){
+    b.disabled = true;
+    try {
+      const r = await api.choose_game_dir();
+      if (r && r.error){ toast(r.error); return; }
+      if (!r || !r.dir) return;                 // 用户点了取消
+      b.textContent = '正在处理…';
+      const st2 = await api.set_game_dir(r.dir);
+      if (st2 && st2.error){ toast(st2.error); return; }
+      if (st2 && st2.gamedir_note) toast(st2.gamedir_note);
+      S = await api.state();
+      render(S);
+      renderWizard();
+    } catch (e){
+      toast('改位置失败：' + ((e && e.message) || e));
+    } finally {
+      b.disabled = false;
+      b.textContent = '更改…';
+    }
+  };
 }
 
 // ══════════ 引导新增两步的交互（昵称 / 加群）══════════

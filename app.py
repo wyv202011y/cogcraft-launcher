@@ -2089,18 +2089,24 @@ class Api:
             return {"error": "没选目录"}
         target = target_game_dir(raw)
         old = os.path.abspath(self.settings.get("game_dir") or os.path.join(appdata_dir(), "client"))
-        if os.path.abspath(target) == old:
+        # 测试模式的资源在同级的 <base>-test（见 game_dir()）：换位置时标准备、搬移、
+        # 判重都得拿实际在用的那个目录来，否则会把 -test 那份留在老盘上重新下一遍。
+        new = target
+        if self.mode() == "test":
+            old = old.rstrip("/\\") + "-test"
+            new = target.rstrip("/\\") + "-test"
+        if os.path.abspath(new) == old:
             return self.state()
         try:
-            os.makedirs(target, exist_ok=True)
-            probe = os.path.join(target, ".cogcraft-write-test")
+            os.makedirs(new, exist_ok=True)
+            probe = os.path.join(new, ".cogcraft-write-test")
             with open(probe, "w", encoding="utf-8") as f:
                 f.write("ok")
             os.remove(probe)
         except Exception as e:
             return {"error": f"这个位置没法写入（可能要管理员权限）：{e}"}
         try:
-            free_gb = shutil.disk_usage(target).free // (1024 ** 3)
+            free_gb = shutil.disk_usage(new).free // (1024 ** 3)
         except Exception:
             free_gb = 0
         if free_gb and free_gb < 3:
@@ -2113,13 +2119,13 @@ class Api:
             has_old = False
         if has_old:
             try:
-                empty = not any(os.scandir(target))
+                empty = not any(os.scandir(new))
             except Exception:
                 empty = False
             if empty:
                 try:
-                    os.rmdir(target)
-                    shutil.move(old, target)
+                    os.rmdir(new)
+                    shutil.move(old, new)
                     note = "已把之前下载的文件搬过来了"
                 except Exception as e:
                     self._log(f"[gamedir] 搬移失败，改为新位置重新下载: {e}")
@@ -2129,7 +2135,7 @@ class Api:
 
         self.settings["game_dir"] = target
         save_settings(self.settings)
-        self._log(f"[gamedir] 资源目录 → {target}（{note}）")
+        self._log(f"[gamedir] 资源目录 → {self.game_dir()}（{note}）")
         # 磁盘类型/剩余空间跟着换到新盘
         try:
             self.hw = hardware.detect(find_java(self.settings), data_dir=self.game_dir())

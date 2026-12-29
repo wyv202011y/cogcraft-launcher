@@ -107,6 +107,24 @@ def _host_of(url: str) -> str:
         return ""
 
 
+# GitHub 直链的加速代理：清单里 file.url 落在 github.com / *.githubusercontent.com 时，
+# 客户端自动拼这些代理前缀当候选源（跟启动器自更新同一套顺序），测速后挑快的。
+# 用户 2026-12-29 定：产物放 GitHub，客户端直接下，但要自动拼接加速代理。
+GH_MIRRORS = ("https://hk.gh-proxy.com/", "https://cdn.gh-proxy.com/", "https://ghfast.top/")
+
+
+def _is_github(url: str) -> bool:
+    h = _host_of(url)
+    return h == "github.com" or h.endswith(".githubusercontent.com")
+
+
+def gh_mirrors(url: str) -> list:
+    """GitHub 地址自动拼的代理候选（非 GitHub 返回空）。"""
+    if not _is_github(url):
+        return []
+    return [p + url for p in GH_MIRRORS]
+
+
 def _usable_mirror(f: dict) -> str:
     """这条文件的 mirror 能不能用。
 
@@ -734,6 +752,11 @@ class Pipeline:
             h = _host_of(mi)
             if h and h not in samples:      # 只有纯 mirror 源才用它当样本
                 samples[h] = (int(f.get("size") or 0), mi)
+        for f in plan["download"]:          # GitHub 直链的代理候选也各测一次
+            for gu in gh_mirrors(f["url"]):
+                gh = _host_of(gu)
+                if gh and gh not in samples:
+                    samples[gh] = (int(f.get("size") or 0), gu)
 
         speeds: dict[str, float] = {}
         # 一条消息同时讲清「要下多少」和「选了哪个源」，避免进度条 3%→2%→3% 来回跳
@@ -788,6 +811,7 @@ class Pipeline:
             mi = _usable_mirror(f)
             if mi:
                 urls.append(mi)
+            urls.extend(gh_mirrors(f["url"]))    # GitHub 直链自动挂代理候选
             if speeds:
                 urls.sort(key=lambda u: -speeds.get(_host_of(u), -1.0))
             last_err = None

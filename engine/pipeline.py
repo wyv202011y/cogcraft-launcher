@@ -24,6 +24,8 @@ import time
 import urllib.request
 from urllib.parse import urlsplit
 
+import net as net_mod  # noqa: E402  # 自家站的国内直连候选（site_mirrors）在这里拼
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
@@ -779,6 +781,11 @@ class Pipeline:
                 gh = _host_of(gu)
                 if gh and gh not in samples:
                     samples[gh] = (int(f.get("size") or 0), gu)
+        for f in plan["download"]:          # 自家站的国内直连候选（吉林这台）也测
+            for mu in net_mod.site_mirrors(f["url"]):
+                mh = _host_of(mu)
+                if mh and mh not in samples:
+                    samples[mh] = (int(f.get("size") or 0), mu)
 
         speeds: dict[str, float] = {}
         # 一条消息同时讲清「要下多少」和「选了哪个源」，避免进度条 3%→2%→3% 来回跳
@@ -834,6 +841,7 @@ class Pipeline:
             if mi:
                 urls.append(mi)
             urls.extend(gh_mirrors(f["url"]))    # GitHub 直链自动挂代理候选
+            urls.extend(net_mod.site_mirrors(f["url"]))   # 自家站文件再挂国内直连候选
             if speeds:
                 urls.sort(key=lambda u: -speeds.get(_host_of(u), -1.0))
             last_err = None

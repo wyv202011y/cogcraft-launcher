@@ -337,6 +337,11 @@ LAN_SITE_PORT = 25585      # 本机 nginx 静态站点：清单 / launcher 元�
 LAN_AUTH_PORT = 8899       # 认证服的**生产形态**：合流在 modadmin 里，挂在 /auth 前缀下
 LAN_TIMEOUT = 4.0          # 内网这一跳只给 4 秒，别拖住界面
 
+# 国内直连候选（吉林家里这台）：主站在香港，配置类小文件走国内这台更快更稳。
+# 家宽 IP 是动态的，变了也不要紧 —— 这个候选连不上/内容不对（sha1 校验）会自动退回主站，
+# 只是多浪费一次几秒钟的尝试。改这里要跟着发版，所以只在「明显更划算」时才加。
+SITE_MIRROR_BASES = ["http://123.172.175.222:25585"]
+
 _SITE_HOSTS = {"cogcraft.top", "www.cogcraft.top"}
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _CONN_DOWN_ERRNO = {
@@ -361,6 +366,30 @@ def lan_site_url(url: str) -> str | None:
     path = u.path or "/"
     q = ("?" + u.query) if u.query else ""
     return f"http://{LAN_HOST}:{LAN_SITE_PORT}{path}{q}"
+
+
+def site_mirrors(url: str) -> list[str]:
+    """自家站地址 → 国内直连候选（不是我们的域名就返回空）。
+
+    主站 www.cogcraft.top 在香港（20Mbps，跨境到国内玩家晚上经常又慢又断）。
+    吉林这台家里服务器上挂着同一份静态站（nginx 25585，内容由 HK2 每 5 分钟拉一次），
+    配置类文件（几十 KB 的小文件）走它快得多。路径一模一样，内容由清单 sha1 兜底，
+    下载完照样校验 —— 所以这里只加候选，不做任何特殊判断。
+    """
+    try:
+        u = urlsplit(url)
+    except Exception:
+        return []
+    if (u.hostname or "").lower() not in _SITE_HOSTS:
+        return []
+    path = u.path or "/"
+    q = ("?" + u.query) if u.query else ""
+    out = []
+    for base in SITE_MIRROR_BASES:
+        b = (base or "").rstrip("/")
+        if b and b not in out:
+            out.append(f"{b}{path}{q}")
+    return out
 
 
 def _has_auth_prefix(path: str) -> bool:

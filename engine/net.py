@@ -847,13 +847,16 @@ def supports_ranges(url: str, timeout: float = 20.0) -> bool:
 
 
 def _fetch_range(url: str, start: int, end: int, dest: str,
-                 timeout: float, chunk: int, insecure: bool) -> int:
+                 timeout: float, chunk: int, insecure: bool,
+                 on_chunk=None) -> int:
     n = 0
     with open(dest, "wb") as f:
         def sink(b):
             nonlocal n
             f.write(b)
             n += len(b)
+            if on_chunk:
+                on_chunk(len(b))
 
         _http_get_stream(url, timeout, chunk, sink, insecure=insecure,
                          extra_headers={"Range": f"bytes={start}-{end}"})
@@ -862,7 +865,7 @@ def _fetch_range(url: str, start: int, end: int, dest: str,
 
 def download_ranges(url: str, dest: str, total: int, parts: int = 16,
                     timeout: float = 120.0, chunk: int = 1 << 18,
-                    insecure: bool = False) -> int:
+                    insecure: bool = False, on_chunk=None) -> int:
     """单文件按 Range 切块并发下，按序拼接后原子替换。
 
     任何一块失败就整体抛错并清掉分片，由调用方回退单线程 ——
@@ -872,7 +875,7 @@ def download_ranges(url: str, dest: str, total: int, parts: int = 16,
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     parts = max(1, min(parts, max(1, total // (1 << 20))))   # 每块至少 1MB
     if parts == 1:
-        return _download_to(url, dest, timeout, 3, chunk, None,
+        return _download_to(url, dest, timeout, 3, chunk, on_chunk,
                             False, insecure)
 
     seg = total // parts
@@ -888,7 +891,8 @@ def download_ranges(url: str, dest: str, total: int, parts: int = 16,
     def work(job):
         s, e, p = job
         try:
-            n = _fetch_range(url, s, e, p, timeout, chunk, insecure)
+            n = _fetch_range(url, s, e, p, timeout, chunk, insecure,
+                             on_chunk=on_chunk)
             if n != e - s + 1:
                 raise IOError(f"分片长度不符：拿到 {n}，应为 {e - s + 1}")
         except Exception as ex:

@@ -174,10 +174,11 @@ def probe_host(url: str, budget: int = _PROBE_BYTES,
 
 def _download(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
               allow_empty: bool = False, insecure: bool = False,
-              expect_size: int | None = None) -> int:
+              expect_size: int | None = None, on_chunk=None) -> int:
     """下载到 dest。实现收敛在 net.py（IPv4 优先 + 原子写 + 退避重试 + 断点续传）。"""
     import net
     return net.download_to(url, dest, timeout=timeout, retries=retries,
+                           on_chunk=on_chunk,
                            allow_empty=allow_empty, insecure=insecure,
                            expect_size=expect_size)
 
@@ -729,9 +730,30 @@ class Pipeline:
 
         done_n = [0]
         got_b = [0]
+        rx_b = [0]                  # 实时收到的字节（含未完成文件）—— 速度/ETA 按它算
         t_start = [time.time()]     # 算平均速率/剩余时间用（进度的「还有多久」）
         lock = threading.Lock()
         errors: list[str] = []
+
+        # 进度原来只在「文件完成」时刷一次。碰上 65MB 的大文件屏幕几分钟不动；
+        # ETA 又是拿「已完成字节 ÷ 总耗时」算，刚起步只完成一个小文件时会算出
+        # 「14 KB/s · 剩 3.7 小时」这种鬼数字（2026-12-29 实测）。
+        # 所以另起一个挂钟线程每秒刷一次，速度按实测收到的字节（rx_b）算。
+        def _rx(n: int) -> None:
+            with lock:
+                rx_b[0] += n
+
+        def _prog_msg() -> tuple:
+            with lock:
+                dn, gb, rb = done_n[0], got_b[0], rx_b[0]
+            el = max(0.5, time.time() - t_start[0])
+            seen = max(gb, rb)
+            rate = seen / el
+            left = max(0, nbytes - seen)
+            eta = (left / rate) if rate > 0 else 0
+            return (0.03 + dn / total * 0.97,
+                    f"{dn}/{total} · {seen / 1048576:.0f} MB · "
+                    f"{_fmt_rate(rate)} · 剩 {_fmt_eta(eta)}")
 
         # ── 先测速，再下 ──
         # 按 host 取样，不按文件：354 个文件其实只有 5 个 host，
@@ -830,12 +852,13 @@ class Pipeline:
                     import net
                     if net.supports_ranges(u):
                         try:
-                            net.download_ranges(u, dest, fsize, parts=parts)
+                            net.download_ranges(u, dest, fsize, parts=parts,
+                                                on_chunk=_rx)
                             return
                         except Exception as ex:
                             self.log(f"[split] {f['path']} 分块失败回退单线程：{ex}")
                 _download(u, dest, allow_empty=expect_zero,
-                          expect_size=(fsize or None))
+                          expect_size=(fsize or None), on_chunk=_rx)
 
             for u in urls:
                 try:
@@ -843,17 +866,8 @@ class Pipeline:
                     with lock:
                         done_n[0] += 1
                         got_b[0] += int(f.get("size") or 0)
-                        # 进度里必须有速度和时间估计：玩家盯着「120/354 · 89 MB」
-                        # 二十分钟不动，会以为卡死了（「坐牢」有一半是这种感觉）。
-                        el = max(0.5, time.time() - t_start[0])
-                        rate = got_b[0] / el
-                        left_bytes = max(0, nbytes - got_b[0])
-                        eta = (left_bytes / rate) if rate > 0 else 0
-                        self._emit(Step.FILES, 0.03 + done_n[0] / total * 0.97,
-                                   f"{done_n[0]}/{total} · "
-                                   f"{got_b[0] / 1048576:.0f} MB · "
-                                   f"{_fmt_rate(rate)} · "
-                                   f"剩 {_fmt_eta(eta)}")
+                    pct, msg = _prog_msg()
+                    self._emit(Step.FILES, pct, msg)
                     return
                 except Exception as e:
                     last_err = e
@@ -880,6 +894,14 @@ class Pipeline:
         # 量大的一头先跑，自家小文件收尾（避免小文件先占满 limit_conn 再等大文件）
         # 线程数只决定「有多少活能同时在排队」，真正在飞的连接数由闸门说了算，
         # 所以这里给足（64/6），不会再出现「线程抢坑、坑又不敢开」的两头空转。
+        stop_tick = threading.Event()
+
+        def _ticker():
+            while not stop_tick.wait(1.0):
+                pct, msg = _prog_msg()
+                self._emit(Step.FILES, pct, msg)
+
+        threading.Thread(target=_ticker, name="files-progress", daemon=True).start()
         try:
             if ext:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
@@ -888,6 +910,7 @@ class Pipeline:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
                     list(ex.map(one, own))
         finally:
+            stop_tick.set()
             _net.set_limiter(None)
             lim.stop()
             st = lim.stats()

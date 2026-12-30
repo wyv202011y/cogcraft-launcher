@@ -240,6 +240,10 @@ def main() -> int:
                     f"chown www:www {args.site_root}/launcher/latest.json && "
                     f"chmod 644 {args.site_root}/launcher/latest.json"], False)
 
+    # 4b) 吉林镜像（本机 25585）的 latest.json 必须同样新：1.2.30 起客户端读元数据是镜像优先，
+    #     本机那份旧了玩家就永远看不到更新。HK2 那边读回刚落的文件、抛给本机 modadmin 写一份。
+    run(ssh_base + [f"{user}@{host}", "php /root/site-sync-launcher-meta.php"], False)
+
     if args.no_verify:
         print(f"[release] ✓ 已发布 {version}（{tag}）到 {args.site_root}，公网自检已跳过")
         return 0

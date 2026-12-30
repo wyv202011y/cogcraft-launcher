@@ -47,7 +47,7 @@ import singleinstance as singleinstance_mod  # noqa: E402  # 单实例锁：Wind
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.27"
+VERSION = "1.2.28"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -462,26 +462,38 @@ class Api:
     def bootstrap(self) -> dict:
         """界面加载后第一件事：探测硬件 + 拉清单 + 算内存方案。"""
         try:
-            java = find_java(self.settings)
-        except Exception:
-            java = None
-        self.hw = self._detect_hardware_cached(java)
-        self._refresh_manifest_sync()
-        # 这里才拿到清单（认证服地址来自清单 auth.api），所以补昵称必须排在它后面。
-        # 丢后台：拉不到只是名字补不上，不许拖慢首屏。
-        rec = auth_mod.load(appdata_dir())
-        if rec and not (rec.get("player_name") and rec.get("uuid")):
-            self._run_bg(self._backfill_auth_name)
-        # 每次启动问一次档位（一次 GET，几十字节）。不这么做的话，后台刚开完
-        # 测试权限，客户端仍拿着 6 小时前的 normal，重启也看不到切换条。
-        # 拉不到只是保持原值，不影响任何流程。
-        if rec:
-            self._run_bg(self._refresh_tier_bg)
-        # 走到这里说明界面已经加载、JS↔Python 桥通了 —— 这才是「这版真的能用」。
-        # 上一轮如果是在自更新，接手脚本正等着这个标记来判断要不要回滚，
-        # 所以必须放在界面真正起来之后写，不能放进程启动那一瞬间。
-        selfupdate_mod.write_start_marker(userdata_dir(), VERSION)
-        return self.state()
+            try:
+                java = find_java(self.settings)
+            except Exception:
+                java = None
+            try:
+                self.hw = self._detect_hardware_cached(java)
+            except Exception as e:
+                # 探测异常不许把 bootstrap 整个炸掉：那样自更新脚本等不到「启动标记」，
+                # 会把一版好好的新版回滚掉（Windows 上 PowerShell 探测超时就是这个）。
+                self._log(f"[hw] 硬件探测失败，按空报告继续：{e}")
+                self.hw = {}
+            self._refresh_manifest_sync()
+            # 这里才拿到清单（认证服地址来自清单 auth.api），所以补昵称必须排在它后面。
+            # 丢后台：拉不到只是名字补不上，不许拖慢首屏。
+            rec = auth_mod.load(appdata_dir())
+            if rec and not (rec.get("player_name") and rec.get("uuid")):
+                self._run_bg(self._backfill_auth_name)
+            # 每次启动问一次档位（一次 GET，几十字节）。不这么做的话，后台刚开完
+            # 测试权限，客户端仍拿着 6 小时前的 normal，重启也看不到切换条。
+            # 拉不到只是保持原值，不影响任何流程。
+            if rec:
+                self._run_bg(self._refresh_tier_bg)
+            return self.state()
+        finally:
+            # 走到这里说明界面已经加载、JS↔Python 桥通了 —— 这才是「这版真的能用」。
+            # 上一轮如果是在自更新，接手脚本正等着这个标记来判断要不要回滚，
+            # 所以必须放在界面真正起来之后写，不能放进程启动那一瞬间。
+            # 用 finally：后面半段就算抛异常，标记也照写（不然会被误判成「新版没起来」）。
+            try:
+                selfupdate_mod.write_start_marker(userdata_dir(), VERSION)
+            except Exception:
+                pass
 
     @staticmethod
     def _hw_fingerprint() -> str:
@@ -2423,6 +2435,20 @@ class Api:
                 self._log(f"[launch] 移走 {rel} 失败：{e}")
         return moved
 
+    def _windowed_size(self) -> tuple[int, int]:
+        """Windows 窗口化启动的窗口尺寸：默认 1280×720，屏幕小就按 80% 缩。"""
+        w, h = 1280, 720
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            sw, sh = int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1))
+            if sw > 0 and sh > 0:
+                w = min(w, int(sw * 0.8))
+                h = min(h, int(sh * 0.8))
+        except Exception:
+            pass
+        return w, h
+
     def _launch_now(self, java: str):
         from launch import build_command
 
@@ -2514,24 +2540,28 @@ class Api:
                         f"先点「开始准备」再进游戏"})
             return
 
-        cmd, _merged = build_command(
-            gd_launch, loader_id, java,
-            {"player_name": cred["player_name"],
-             # 版本号以前写死在 launch.py 里是 1.0.0，服务端日志/mcsm 面板
-             # 全靠它认客户端版本，写死等于永久骗自己。
-             "launcher_version": VERSION,
-             "uuid": cred["uuid"],
-             "access_token": cred["access_token"],
-             # 外置登录在规范里也填 mojang（见 authlib-injector 启动器技术规范）
-             "user_type": "mojang",
-             "max_memory_mb": rec["xmx_mb"],
-             "server_address": addr or "",
-             # 认证地址靠 authlib 自带的 minecraft.api.* 开关传给游戏进程，
-             # 不再用 -javaagent（macOS 上任何 javaagent 都会弄坏 JVM 的
-             # 平台编码，详见 engine/auth.py 顶部那段）。参数顺序不敏感。
-             "extra_jvm": (auth_mod.yggdrasil_args(self.manifest)
-                           + rec["jvm_args"]
-                           + (self.manifest.get("jvm", {}).get("extra_args") or []))})
+        _opts = {"player_name": cred["player_name"],
+                 # 版本号以前写死在 launch.py 里是 1.0.0，服务端日志/mcsm 面板
+                 # 全靠它认客户端版本，写死等于永久骗自己。
+                 "launcher_version": VERSION,
+                 "uuid": cred["uuid"],
+                 "access_token": cred["access_token"],
+                 # 外置登录在规范里也填 mojang（见 authlib-injector 启动器技术规范）
+                 "user_type": "mojang",
+                 "max_memory_mb": rec["xmx_mb"],
+                 "server_address": addr or "",
+                 # 认证地址靠 authlib 自带的 minecraft.api.* 开关传给游戏进程，
+                 # 不再用 -javaagent（macOS 上任何 javaagent 都会弄坏 JVM 的
+                 # 平台编码，详见 engine/auth.py 顶部那段）。参数顺序不敏感。
+                 "extra_jvm": (auth_mod.yggdrasil_args(self.manifest)
+                               + rec["jvm_args"]
+                               + (self.manifest.get("jvm", {}).get("extra_args") or []))}
+        if sys.platform == "win32":
+            # Windows 窗口化启动：给 --width/--height 触发 has_custom_resolution，
+            # 游戏就在这个尺寸的窗口里开（options.txt 里 fullscreen:false 本来就同步强制）。
+            _w, _h = self._windowed_size()
+            _opts["width"], _opts["height"] = _w, _h
+        cmd, _merged = build_command(gd_launch, loader_id, java, _opts)
 
         self.emit("phase", {"phase": "launching", "text": "正在启动游戏…"})
         si = None

@@ -38,8 +38,14 @@ WIN_DIR_NAME = "cogcraft"
 WIN_EXE_NAME = "cogcraft.exe"
 
 # 脚本等旧进程消失的上限、等新版本自报启动成功的上限（秒）
+# 启动标记要等界面加载完、JS↔Python 桥打通才写（app.bootstrap 末尾），而界面那侧
+# 等桥接本身就给 60 秒（ui/js/09-bench-install.js），再加上冷机 WebView2 启动、
+# 硬件探测（PowerShell 最长 25s）、拉清单（最坏 2×15s）—— 45 秒根本不够，
+# 慢一点就会被误判成「新版没起来」而回滚（2026-12-30 用户反馈「自动更新不稳定」）。
 WAIT_EXIT_SEC = 60
-WAIT_BOOT_SEC = 45
+WAIT_BOOT_SEC = 180
+# 超时后如果新版进程还活着，再宽限这么久才放弃回滚（只等不删目录）
+WAIT_BOOT_GRACE_SEC = 120
 
 
 # ────────────────────────── 环境判定 ──────────────────────────
@@ -415,9 +421,20 @@ set /a i=0
 :wait_boot
 if exist "%MARKER%" goto ok
 set /a i+=1
-if %i% GEQ __WAIT_BOOT__ goto rollback
+if %i% GEQ __WAIT_BOOT__ goto boot_timeout
 timeout /t 1 /nobreak >nul
 goto wait_boot
+
+:boot_timeout
+rem 超时先别急着回滚：新进程可能只是还在加载（WebView2 冷启动/硬件探测/拉清单）。
+rem 进程还活着就继续等，最多到 __WAIT_BOOT_HARD__；进程没了才说明真的没起来。
+if exist "%MARKER%" goto ok
+tasklist /FI "IMAGENAME eq %EXE%" /NH 2>nul | find /I "%EXE%" >nul
+if errorlevel 1 goto rollback
+set /a i+=1
+if %i% GEQ __WAIT_BOOT_HARD__ goto rollback_abandon
+timeout /t 1 /nobreak >nul
+goto boot_timeout
 
 :bak_fail
 echo 备份旧版本失败，中止（启动器未改动） >> "%LOG%"
@@ -430,9 +447,24 @@ exit /b 0
 
 :rollback
 echo 新版未启动成功，回滚 >> "%LOG%"
-if exist "%TARGET%" rmdir /s /q "%TARGET%"
+rem 回滚前先确认没有在跑的 cogcraft.exe —— 有进程占着就删不干净，
+rem 目录删一半等于把启动器弄坏（1.2.27 之前「自动更新后客户端打不开」就是这个）。
+tasklist /FI "IMAGENAME eq %EXE%" /NH 2>nul | find /I "%EXE%" >nul
+if not errorlevel 1 goto rollback_abandon
+if exist "%TARGET%" rmdir /s /q "%TARGET%" >nul 2>&1
+if exist "%TARGET%" goto rollback_fail
 move "%BAK%" "%TARGET%" >nul 2>&1
+if errorlevel 1 goto rollback_fail
+if not exist "%TARGET%\%EXE%" goto rollback_fail
 start "" "%TARGET%\%EXE%"
+exit /b 1
+
+:rollback_abandon
+echo 新版进程仍在运行但没写启动标记，放弃回滚（目录未动） >> "%LOG%"
+exit /b 1
+
+:rollback_fail
+echo 回滚未能完成（目录可能被占用），旧版备份留在 "%BAK%" >> "%LOG%"
 exit /b 1
 """
 
@@ -580,6 +612,7 @@ def build_script(root: str, state_dir: str, version: str, pid: int | None = None
         "__MARKER__": _winq(marker), "__PID__": str(pid),
         "__EXE__": WIN_EXE_NAME,
         "__WAIT_EXIT__": str(WAIT_EXIT_SEC), "__WAIT_BOOT__": str(WAIT_BOOT_SEC),
+        "__WAIT_BOOT_HARD__": str(WAIT_BOOT_SEC + WAIT_BOOT_GRACE_SEC),
     }.items():
         body = body.replace(k, v)
     path = os.path.join(os.path.dirname(staged), "update.bat")

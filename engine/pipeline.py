@@ -717,12 +717,12 @@ class Pipeline:
         # 同族旧版本（清单只认发布时知道的老名字，玩家机器上更早的版本靠这一步兜住）
         stale = plan.get("stale") or []
         if stale:
-            self._log("[files] 清理同族旧版本 %d 个：%s"
+            self.log("[files] 清理同族旧版本 %d 个：%s"
                       % (len(stale), "、".join(os.path.basename(x) for x in stale[:6])))
 
         extra = plan.get("extra") or []
         if extra:
-            self._log("[files] 移出清单外模组 %d 个：%s"
+            self.log("[files] 移出清单外模组 %d 个：%s"
                       % (len(extra), "、".join(os.path.basename(x) for x in extra[:6])))
 
         if not total:

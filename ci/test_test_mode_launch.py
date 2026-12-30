@@ -36,12 +36,13 @@ class FakeProc:
         return 0
 
 
-def run_launch(settings_game_dir: str, mode_dir: str):
-    """跑一遍 _launch_now，返回 build_command 收到的 game_dir。"""
+def run_launch(settings_game_dir: str, mode_dir: str, platform: str | None = None):
+    """跑一遍 _launch_now，返回 (game_dir, opts)。platform 设了就先切 sys.platform。"""
     seen = {}
 
     def fake_build(game_dir, loader_id, java, opts):
         seen["game_dir"] = game_dir
+        seen["opts"] = opts
         return (["java"], {})
 
     launch_mod.build_command = fake_build
@@ -66,18 +67,43 @@ def run_launch(settings_game_dir: str, mode_dir: str):
         emit=lambda *a, **k: None,
         _log=lambda *a, **k: None,
         _bump_launch_count=lambda: None,
+        _windowed_size=lambda: (1280, 720),
     )
-    app_mod.Api._launch_now(fake, "/bin/true")
-    return seen.get("game_dir")
+    old_platform = sys.platform
+    added = []
+    if platform:
+        sys.platform = platform
+        for name, val in (("STARTUPINFO", lambda: types.SimpleNamespace(dwFlags=0)),
+                          ("STARTF_USESHOWWINDOW", 1)):
+            if not hasattr(app_mod.subprocess, name):
+                setattr(app_mod.subprocess, name, val)
+                added.append(name)
+    try:
+        app_mod.Api._launch_now(fake, "/bin/true")
+    finally:
+        sys.platform = old_platform
+        for name in added:
+            try:
+                delattr(app_mod.subprocess, name)
+            except Exception:
+                pass
+    return seen.get("game_dir"), seen.get("opts") or {}
 
 
 print("== 测试模式：装 client-test，启动也必须读 client-test ==")
-got = run_launch("/Users/x/data/client", "/Users/x/data/client-test")
+got, _opts = run_launch("/Users/x/data/client", "/Users/x/data/client-test")
 check("build_command 用的是 client-test", got == "/Users/x/data/client-test", got)
 
 print("== 正常模式：仍然是 client（不能把测试目录硬塞给所有人）==")
-got = run_launch("/Users/x/data/client", "/Users/x/data/client")
+got, _opts = run_launch("/Users/x/data/client", "/Users/x/data/client")
 check("build_command 用的是 client", got == "/Users/x/data/client", got)
+
+print("== Windows 窗口化启动：win32 传 width/height，其他平台不传 ==")
+_got, opts_win = run_launch("/Users/x/data/client", "/Users/x/data/client", platform="win32")
+check("win32 有 width/height（默认 1280×720）",
+      opts_win.get("width") == 1280 and opts_win.get("height") == 720, opts_win)
+_got, opts_mac = run_launch("/Users/x/data/client", "/Users/x/data/client", platform="darwin")
+check("darwin 不传 width/height", "width" not in opts_mac and "height" not in opts_mac, opts_mac)
 
 print()
 if fails:

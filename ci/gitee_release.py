@@ -174,13 +174,19 @@ def upload_attach(owner: str, repo: str, token: str, release_id: int, path: str)
             f"Content-Type: {mime}\r\n\r\n").encode()
     tail = f"\r\n--{boundary}--\r\n".encode()
     data = head + blob + tail
-    url = f"{API}/repos/{owner}/{repo}/releases/{release_id}/attach_files"
+    url = (f"{API}/repos/{owner}/{repo}/releases/{release_id}/attach_files"
+           f"?access_token={urllib.parse.quote(token)}")
     log(f"上传 {name}（{size / 1048576:.1f} MB）…")
     code, raw = req("POST", url, data=data,
                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                     timeout=1800)
     if code >= 400:
-        raise RuntimeError(f"上传 {name} 失败 HTTP {code}: {raw[:300].decode('utf-8', 'replace')}")
+        body = raw[:300].decode("utf-8", "replace")
+        hint = ""
+        if code == 404 or "Not Found Project" in body:
+            hint = ("  ← 404 Not Found Project 通常是「URL 里没带 access_token」或 token 没 projects 权限"
+                    "（私有仓库缺 token 时 Gitee 一律回这句）")
+        raise RuntimeError(f"上传 {name} 失败 HTTP {code}: {body}{hint}")
     log(f"  ✓ 已上传 {name}")
     try:
         return json.loads(raw)

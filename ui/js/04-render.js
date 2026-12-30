@@ -88,7 +88,18 @@ function render(st){
   // 桥接失败/初始化失败那两条路曾经把 onclick 改成 location.reload()，之后再也回不去，
   // 表现就是「界面已就绪，点进入游戏没反应」。每次重画都重新绑一次，堵死这个坑。
   if (typeof mainClick === 'function') $('btnMain').onclick = mainClick;
-  if (pending.files > 0 || needLoader || needClean) {
+  if (st.booting) {
+    // 后端还在后台初始化（硬件 / 清单 / 文件校验）：别让玩家点，文案照实说。
+    // 这时 pending / installed 都是空壳值，不能拿来判「待准备 / 已就绪」。
+    ready = false;
+    $('btnMain').textContent = '正在检查…';
+    $('btnMain').disabled = true;
+    setBar('indet');
+    $('pText').textContent = '正在读取硬件与清单…';
+    $('pPct').textContent = '';
+    $('pill').className = 'pill'; $('pill').textContent = '检查中';
+    $('tbState').textContent = '检查中';
+  } else if (pending.files > 0 || needLoader || needClean) {
     ready = false;
     $('btnMain').textContent = pending.files > 0
       ? '开始准备 (' + pending.files + ' 个文件)'

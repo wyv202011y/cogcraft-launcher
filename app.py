@@ -359,6 +359,11 @@ class Api:
         self.win = None
         self.settings = load_settings()
         self.hw: dict = {}
+        # 后台初始化（硬件探测 / 拉清单 / 校验文件）做完了没有。
+        # bootstrap() 现在立刻返回，这些重活丢后台线程 —— 原因见 bootstrap 的注释。
+        self._booted = False
+        self._boot_thread: threading.Thread | None = None
+        self._boot_java: str | None = None
         self.manifest: dict = {}
         self.manifest_error: str | None = None
         self.pipeline: pipeline_mod.Pipeline | None = None
@@ -463,31 +468,25 @@ class Api:
 
     # ── 初始化 ──
     def bootstrap(self) -> dict:
-        """界面加载后第一件事：探测硬件 + 拉清单 + 算内存方案。"""
+        """界面加载后第一件事：**马上**返回一版轻量 state，重活丢后台。
+
+        2026-12-30：以前这里同步做「找 Java → PowerShell 探硬件 → 拉清单（网络，最坏
+        超时两次）→ 校验 400+MB 文件（首轮要算 sha1）」。pywebview 的 JS-API 调用是
+        跑在 WebView2 的 UI 线程上的 —— 这一串在冷机 / 刚更新完能冻几十秒，玩家看到的
+        就是「启动卡死 / 未响应」。现在：
+          · 这里只做马上能做完的事，返回 state（booting=True）
+          · 硬件 / 清单 / 校验丢后台线程，算完 emit("state", ...) 推一版完整 data，
+            界面同时轮询 boot_status() 兜底（macOS 后台 evaluate_js 会被静默丢）
+        """
         try:
             try:
-                java = find_java(self.settings)
+                self._boot_java = find_java(self.settings)
             except Exception:
-                java = None
-            try:
-                self.hw = self._detect_hardware_cached(java)
-            except Exception as e:
-                # 探测异常不许把 bootstrap 整个炸掉：那样自更新脚本等不到「启动标记」，
-                # 会把一版好好的新版回滚掉（Windows 上 PowerShell 探测超时就是这个）。
-                self._log(f"[hw] 硬件探测失败，按空报告继续：{e}")
-                self.hw = {}
-            self._refresh_manifest_sync()
-            # 这里才拿到清单（认证服地址来自清单 auth.api），所以补昵称必须排在它后面。
-            # 丢后台：拉不到只是名字补不上，不许拖慢首屏。
-            rec = auth_mod.load(appdata_dir())
-            if rec and not (rec.get("player_name") and rec.get("uuid")):
-                self._run_bg(self._backfill_auth_name)
-            # 每次启动问一次档位（一次 GET，几十字节）。不这么做的话，后台刚开完
-            # 测试权限，客户端仍拿着 6 小时前的 normal，重启也看不到切换条。
-            # 拉不到只是保持原值，不影响任何流程。
-            if rec:
-                self._run_bg(self._refresh_tier_bg)
-            return self.state()
+                self._boot_java = None
+            st = self.state()
+            st["booting"] = not self._booted
+            self._start_boot_heavy()
+            return st
         finally:
             # 走到这里说明界面已经加载、JS↔Python 桥通了 —— 这才是「这版真的能用」。
             # 上一轮如果是在自更新，接手脚本正等着这个标记来判断要不要回滚，
@@ -497,6 +496,48 @@ class Api:
                 selfupdate_mod.write_start_marker(userdata_dir(), VERSION)
             except Exception:
                 pass
+
+    def _start_boot_heavy(self) -> None:
+        """启动时的重活丢后台线程（只起一次）。"""
+        if self._boot_thread and self._boot_thread.is_alive():
+            return
+        self._boot_thread = self._run_bg(self._boot_worker)
+
+    def _boot_worker(self) -> None:
+        try:
+            try:
+                self.hw = self._detect_hardware_cached(self._boot_java)
+            except Exception as e:
+                # 探测异常不许把启动炸掉：那样自更新脚本等不到「启动标记」，
+                # 会把一版好好的新版回滚掉（Windows 上 PowerShell 探测超时就是这个）。
+                self._log(f"[hw] 硬件探测失败，按空报告继续：{e}")
+                self.hw = {}
+            try:
+                self._refresh_manifest_sync()
+            except Exception as e:
+                self._log(f"[boot] 拉清单异常（用本地缓存继续）：{e}")
+            # 这里才拿到清单（认证服地址来自清单 auth.api），所以补昵称必须排在它后面。
+            try:
+                rec = auth_mod.load(appdata_dir())
+                if rec and not (rec.get("player_name") and rec.get("uuid")):
+                    self._run_bg(self._backfill_auth_name)
+                # 每次启动问一次档位（一次 GET，几十字节）。不这么做的话，后台刚开完
+                # 测试权限，客户端仍拿着 6 小时前的 normal，重启也看不到切换条。
+                if rec:
+                    self._run_bg(self._refresh_tier_bg)
+            except Exception as e:
+                self._log(f"[boot] 认证收尾失败（不影响使用）：{e}")
+        finally:
+            self._booted = True
+            # 推一版完整 state（这批数据才是界面真正要的：硬件 / 变体 / 待下载量）
+            try:
+                self.emit("state", self.state())
+            except Exception as e:
+                self._log(f"[boot] 推送完整 state 失败（界面会自己轮询回来）：{e}")
+
+    def boot_status(self) -> dict:
+        """界面轮询用：后台初始化（硬件 / 清单 / 校验）做完了没有。"""
+        return {"booted": bool(self._booted)}
 
     @staticmethod
     def _hw_fingerprint() -> str:
@@ -775,15 +816,18 @@ class Api:
         family = self.variant_family() or auto_variant
         variant_id = self.resolve_variant_id(family, mf) or auto_variant
         try:
-            rec = jvm_mod.recommend(hw, family,
-                                    self.settings.get("memory_mb"),
-                                    bench=bench)
+            # 后台初始化没结束前不算：这时 hw 还是空的，算出来只有「无法读取物理内存」
+            # 这种假警告，界面也会先被 booting 状态盖住。
+            rec = (jvm_mod.recommend(hw, family, self.settings.get("memory_mb"),
+                                     bench=bench) if self._booted else {})
         except Exception:
             rec = {}
 
         variants = manifest_mod.variant_summary(mf, self.tier()) if mf else []
         plan = {}
-        if mf:
+        # 后台初始化没结束前不校验（首次要真算 400+MB 的 sha1，几十秒 —— 那是
+        # 「启动卡死」的老病根）；等 _booted 之后才做，那时它跑在后台线程里。
+        if mf and self._booted:
             try:
                 v = manifest_mod.pick_variant(mf, variant_id, self.tier())
                 plan = manifest_mod.plan_sync(v, self.game_dir(),

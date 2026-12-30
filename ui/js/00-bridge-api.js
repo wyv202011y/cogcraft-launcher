@@ -17,6 +17,7 @@ function realApi(HWD){
   const clone = (o) => JSON.parse(JSON.stringify(o));
   return {
     bootstrap: async () => clone(HWD),
+    boot_status: async () => ({booted: true}),
     state: async () => clone(HWD),
     start: async () => ({ok:true}),
     launch: async () => ({ok:true}),
@@ -144,6 +145,7 @@ function mockApi(){
   const clone = (o) => JSON.parse(JSON.stringify(o));
   return {
     bootstrap: async () => clone(HWD),
+    boot_status: async () => ({booted: true}),
     state: async () => clone(HWD),
     auth_login: async (u) => {
       // 预览封禁态：账号填 banned 即可（真后端由认证服下发同一段文案和 wiped 统计）

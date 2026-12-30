@@ -77,6 +77,22 @@ function showBridgeFail(){
   })();
 }
 
+// 后台初始化（硬件探测 / 拉清单 / 校验）跑完没有：每 400ms 问一次 boot_status。
+// macOS 上后台线程 evaluate_js 会被静默丢，所以不能只靠后端推 state —— 这里轮询兜底，
+// 完成后拿一份完整 state 回来重画。
+async function waitBootDone(){
+  for (let i = 0; i < 1500; i++) {       // 最长约 10 分钟，真慢的机器也够
+    await new Promise(function(r){ setTimeout(r, 400); });
+    let b = null;
+    try { b = await api.boot_status(); } catch (e) { return null; }
+    if (!b) return null;
+    if (b.booted) {
+      try { return await api.state(); } catch (e) { return null; }
+    }
+  }
+  return null;
+}
+
 // ═══ 启动 ═══
 (async function init(){
   try {
@@ -105,8 +121,15 @@ function showBridgeFail(){
       return;
     }
     try { sessionStorage.removeItem('__bridgeReload'); } catch (_){}
-    const st = await api.bootstrap();
+    let st = await api.bootstrap();
     render(st);
+    // booting=true：硬件探测 / 拉清单 / 校验文件正在后台线程里跑。这期间界面只显示
+    // 「正在检查…」，跑完再画完整数据 —— 以前这些是在 WebView2 的 UI 线程上同步做的，
+    // 冷机 / 刚更新完能冻几十秒，玩家看到的就是「启动卡死 / 未响应」。
+    if (st && st.booting) {
+      const st2 = await waitBootDone();
+      if (st2) { st = st2; render(st); }
+    }
     resetSteps();
     // 开发/截图用：index.html?panel=1 直接展开设置面板
     if (location.search.indexOf('panel=1') >= 0) $('panel').classList.add('on');

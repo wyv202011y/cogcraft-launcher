@@ -32,7 +32,7 @@ STATE = {
                  "cpu": {"name": "x", "threads": 8},
                  "ram": {"total_mb": 16384},
                  "gpu": [{"name": "g"}]},
-    "memory": {"xmx_mb": 8192, "gc": "ZGC"},
+    "memory": {"xmx_mb": 6912, "gc": "G1"},
     "variant": "full",
     "variants": [{"id": "full", "mods_count": 138}],
 }

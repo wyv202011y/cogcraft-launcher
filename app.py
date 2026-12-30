@@ -225,7 +225,6 @@ DEFAULT_SETTINGS = {
     "game_dir": None,
     "auto_join": True,
     "windowed": True,         # Windows：默认窗口化启动（启动参数带 --width 1280 --height 720）
-    "prefer_zgc": False,
     "onboarded": False,       # 首次引导是否走完
     "server_address": "",     # "" = 自动（内网可达用内网，否则用清单里的公网地址）
     # ── Phase 5 测试模式 ──
@@ -778,7 +777,6 @@ class Api:
         try:
             rec = jvm_mod.recommend(hw, family,
                                     self.settings.get("memory_mb"),
-                                    bool(self.settings.get("prefer_zgc")),
                                     bench=bench)
         except Exception:
             rec = {}
@@ -1455,7 +1453,6 @@ class Api:
                 _bench = _cb if self._bench_fresh(_cb) else None
                 rec = jvm_mod.recommend(self.hw, family,
                                         self.settings.get("memory_mb"),
-                                        bool(self.settings.get("prefer_zgc")),
                                         bench=_bench)
             except Exception:
                 rec = {}
@@ -2299,7 +2296,6 @@ class Api:
         """恢复推荐：清掉手调的版本与内存，交还给硬件自动判断。"""
         self.settings["variant"] = None
         self.settings["memory_mb"] = None
-        self.settings["prefer_zgc"] = False
         save_settings(self.settings)
         return self.state()
 
@@ -2474,7 +2470,6 @@ class Api:
             _bench = None
         rec = jvm_mod.recommend(self.hw, family,
                                 self.settings.get("memory_mb"),
-                                bool(self.settings.get("prefer_zgc")),
                                 bench=_bench)
 
         srv = self.server_choice()

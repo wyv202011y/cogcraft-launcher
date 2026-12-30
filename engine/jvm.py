@@ -116,13 +116,6 @@ G1_ARGS = [
     "-XX:+UseStringDeduplication",
 ]
 
-ZGC_ARGS = [
-    "-XX:+UseZGC",
-    "-XX:+ZGenerational",
-    "-XX:+DisableExplicitGC",
-    "-XX:+UseStringDeduplication",
-]
-
 # 与内存无关、每台机器都该带的
 COMMON_ARGS = [
     # 前面实测过：域名只返回 IPv6 时无 IPv6 的机器会卡 40 秒
@@ -131,17 +124,13 @@ COMMON_ARGS = [
 ]
 
 
-def _gc_args(xmx_mb: int, prefer_zgc: bool, java_major: int | None = None) -> tuple[str, list[str]]:
-    """GC 选择。堆 >= ZGC_MIN_HEAP_MB（8G）才用 ZGC（小堆上 ZGC 的内存/吞吐开销
-    反而拖累 1% low，由 detect_mode 的平衡算法统一把关）。
+def _gc_args(xmx_mb: int, java_major: int | None = None) -> tuple[str, list[str]]:
+    """GC 固定 G1（Aikar 参数）。
 
-    -XX:+ZGenerational 是 JDK 21 才有的分代 ZGC，JDK 17 上加了会直接启动失败。
+    2026-12-30 起弃用 ZGC：玩家实测反馈 1% low 反而更低 —— 16G 机器上 ZGC 额外
+    吃 20~30% 内存，8G 堆偏紧，JDK21 分代 ZGC 的吞吐也不如 G1。堆小的机器更不该用。
+    参数保留 java_major 只是为了调用点稳定（以前按 JDK 版本裁剪 -XX:+ZGenerational）。
     """
-    if prefer_zgc and xmx_mb >= ZGC_MIN_HEAP_MB:
-        args = list(ZGC_ARGS)
-        if java_major is not None and java_major < 21:
-            args = [a for a in args if a != "-XX:+ZGenerational"]
-        return "ZGC", args
     return "G1", list(G1_ARGS)
 
 
@@ -151,7 +140,7 @@ def _gc_args(xmx_mb: int, prefer_zgc: bool, java_major: int | None = None) -> tu
 #   · 堆太小 → GC 频繁触发，每隔几秒卡一下 → 1% low 直接崩；
 #   · 堆太大 → 每次 GC 要扫更多存活对象，单次停顿变长，还挤压系统内存
 #     （系统开始换页更卡）→ 1% low 同样崩。
-# 平衡点：堆 ≈ 驻留集 / 目标占用率；GC 按机器规格在 G1 / 分代 ZGC 之间选。
+# 平衡点：堆 ≈ 驻留集 / 目标占用率；GC 固定 G1（ZGC 已弃用）。
 #
 # 驻留集 = 整合包跑稳之后常驻在堆里的对象量估算（不是推荐堆大小）。
 
@@ -165,15 +154,7 @@ HEAP_UTIL_TARGET = 0.60
 # 堆最多放到驻留集 2 倍：再大不减少 GC 次数，只拉长每次停顿。
 HEAP_MAX_FACTOR = 2.0
 
-# 分代 ZGC 的启用门槛（同时满足才切，否则一律 G1）：
-#   · 堆 >= 8G：小堆上 ZGC 的吞吐/内存开销反而拖累 1% low
-#   · 线程 >= 8：并发标记要有核可用，少核上 G1 更稳
-#   · 物理内存 >= 16G：ZGC 额外吃 20~30% 内存
-#   · JDK 21+（-XX:+ZGenerational 是 21 才有的）
-ZGC_MIN_HEAP_MB = 8192
-ZGC_MIN_THREADS = 8
-ZGC_MIN_RAM_MB = 16 * 1024
-ZGC_MIN_JAVA = 21
+# （ZGC 门槛常量 2026-12-30 随 ZGC 一起删了 —— 见 _gc_args）
 
 
 def _round_mb(v: float, step: int = 256) -> int:
@@ -189,14 +170,15 @@ def _bench_stall_ref() -> float:
         return 0.0
 
 
-def detect_mode(hw: dict, variant: str = "full", bench: dict | None = None,
-                prefer_zgc: bool = False) -> dict:
+def detect_mode(hw: dict, variant: str = "full", bench: dict | None = None) -> dict:
     """探测这台电脑适合的 JVM 模式 —— 纯函数，无副作用。
 
     返回 {mode, label, reason, heap_mb, gc, live_mb}
-      · lite        省内存模式：小内存 / 少核 / 32 位 → 堆收紧，G1
-      · balanced    均衡模式：常规机器 → 堆≈驻留集/0.60，G1（Aikar 参数）
-      · low-latency 低延迟模式：大内存 + 多核 + 堆够大 → 分代 ZGC（停顿短）
+      · lite      省内存模式：小内存 / 少核 / 32 位 → 堆收紧，G1
+      · balanced  均衡模式：常规机器 → 堆≈驻留集/0.60，G1（Aikar 参数）
+
+    GC 一律 G1 —— 2026-12-30 起弃用 ZGC（原来满足 16G/8线程/JDK21/full 会切低延迟
+    分代 ZGC，玩家反馈 1% low 更低）。
     """
     warnings: list[dict] = []
     ram = hw.get("ram") or {}
@@ -230,39 +212,21 @@ def detect_mode(hw: dict, variant: str = "full", bench: dict | None = None,
         xmx = MIN_XMX_MB
     xmx = max(512, xmx)
 
-    # ③ GC 选型：满足 ZGC 门槛才用分代 ZGC，否则 G1（Aikar 参数）
-    #    ZGC 门槛够了但堆还不到 8G → 用多给一点堆换低停顿（均衡算法的一部分），
-    #    但仍封顶 2×驻留集，不白占内存。
-    zgc_eligible = (jbits != 32
-                    and (jmajor is None or int(jmajor) >= ZGC_MIN_JAVA)
-                    and threads >= ZGC_MIN_THREADS
-                    and total >= ZGC_MIN_RAM_MB)
-    if zgc_eligible and family == "full":
-        heap = min(max(xmx, ZGC_MIN_HEAP_MB), int(live * HEAP_MAX_FACTOR), ceiling)
-        if heap >= ZGC_MIN_HEAP_MB:
-            xmx = heap
-            mode, label, gc = "low-latency", "低延迟模式", "ZGC"
-            reason = (f"{total // 1024} GB 内存 / {threads} 线程，用 {xmx} MB 堆 "
-                      f"换分代 ZGC（停顿短，1% low 更稳）")
-        else:
-            mode, label, gc = "balanced", "均衡模式", "G1"
-            reason = f"{total // 1024} GB 内存 / {threads} 线程 → 堆≈驻留集/0.60，G1 调优参数"
-    elif total < 12 * 1024 or threads < 4 or jbits == 32:
+    # ③ 模式：只有「省内存 / 均衡」两档；GC 一律 G1（ZGC 已弃用，见 _gc_args）
+    if total < 12 * 1024 or threads < 4 or jbits == 32:
         mode, label, gc = "lite", "省内存模式", "G1"
         reason = (f"{total // 1024} GB 内存 / {threads} 线程，资源紧张 "
                   f"→ 堆收在安全上限内（{xmx} MB），G1 精简参数")
     else:
         mode, label, gc = "balanced", "均衡模式", "G1"
         reason = f"{total // 1024} GB 内存 / {threads} 线程 → 堆≈驻留集/0.60（{xmx} MB），G1 调优参数"
-    if prefer_zgc and not zgc_eligible:
-        reason += "（ZGC 需内存≥16G、线程≥8、JDK21；当前不满足）"
 
     return {"mode": mode, "label": label, "reason": reason,
             "heap_mb": int(xmx), "gc": gc, "live_mb": live}
 
 
 def recommend(hw: dict, variant: str, user_xmx: int | None = None,
-              prefer_zgc: bool = False, bench: dict | None = None) -> dict:
+              bench: dict | None = None) -> dict:
     """产出最终 JVM 配置。
 
     返回:
@@ -282,7 +246,7 @@ def recommend(hw: dict, variant: str, user_xmx: int | None = None,
 
     _, full_ok = _tier_for(total, variant)
     ceiling = hard_ceiling(total)
-    mode = detect_mode(hw, variant, bench, prefer_zgc)
+    mode = detect_mode(hw, variant, bench)
 
     # 32 位 Java 是硬约束，优先于一切（必须在任何 clamp 之前收窄上限）
     java_major = java.get("major")
@@ -333,12 +297,7 @@ def recommend(hw: dict, variant: str, user_xmx: int | None = None,
             warnings.append({"level": "warn",
                              "text": f"安装盘剩余空间仅 {free} MB，客户端完整安装约需 3~5 GB"})
 
-    want_zgc = prefer_zgc or (mode["gc"] == "ZGC" and xmx >= ZGC_MIN_HEAP_MB)
-    gc_name, gc_list = _gc_args(xmx, want_zgc, java_major)
-    if gc_name != "ZGC" and mode["mode"] == "low-latency":
-        mode = dict(mode)
-        mode.update(mode="balanced", label="均衡模式",
-                    reason=mode["reason"] + "（最终堆不够 8 GB，回落 G1）")
+    gc_name, gc_list = _gc_args(xmx, java_major)
 
     # 小堆不要开 StringDeduplication（收益低于开销）
     if xmx < 4096 and "-XX:+UseStringDeduplication" in gc_list:

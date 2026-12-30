@@ -47,7 +47,7 @@ import singleinstance as singleinstance_mod  # noqa: E402  # 单实例锁：Wind
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.28"
+VERSION = "1.2.29"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -224,6 +224,7 @@ DEFAULT_SETTINGS = {
     "java_path": None,
     "game_dir": None,
     "auto_join": True,
+    "windowed": True,         # Windows：默认窗口化启动（启动参数带 --width 1280 --height 720）
     "prefer_zgc": False,
     "onboarded": False,       # 首次引导是否走完
     "server_address": "",     # "" = 自动（内网可达用内网，否则用清单里的公网地址）
@@ -239,6 +240,9 @@ DEFAULT_SETTINGS = {
 
 # 启动满这么多次之后才提赞助：前几次是「能不能玩」的阶段，说什么都像打扰。
 DONATE_AFTER_LAUNCHES = 10
+
+# Windows 默认窗口化启动的窗口尺寸：固定值，不按屏幕分辨率算。
+WIN_WINDOWED_SIZE = (1280, 720)
 
 # 探活结果按地址缓存，避免每次 state() 都白等超时
 _PROBE_CACHE: dict[str, tuple[float, bool]] = {}
@@ -2255,6 +2259,12 @@ class Api:
         save_settings(self.settings)
         return self.state()
 
+    def set_windowed(self, on: bool) -> dict:
+        """Windows 默认窗口化启动开关（固定 1280×720）。"""
+        self.settings["windowed"] = bool(on)
+        save_settings(self.settings)
+        return self.state()
+
     def server_choice(self) -> dict:
         """这次到底连哪个地址。
 
@@ -2435,20 +2445,6 @@ class Api:
                 self._log(f"[launch] 移走 {rel} 失败：{e}")
         return moved
 
-    def _windowed_size(self) -> tuple[int, int]:
-        """Windows 窗口化启动的窗口尺寸：默认 1280×720，屏幕小就按 80% 缩。"""
-        w, h = 1280, 720
-        try:
-            import ctypes
-            u = ctypes.windll.user32
-            sw, sh = int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1))
-            if sw > 0 and sh > 0:
-                w = min(w, int(sw * 0.8))
-                h = min(h, int(sh * 0.8))
-        except Exception:
-            pass
-        return w, h
-
     def _launch_now(self, java: str):
         from launch import build_command
 
@@ -2556,10 +2552,11 @@ class Api:
                  "extra_jvm": (auth_mod.yggdrasil_args(self.manifest)
                                + rec["jvm_args"]
                                + (self.manifest.get("jvm", {}).get("extra_args") or []))}
-        if sys.platform == "win32":
-            # Windows 窗口化启动：给 --width/--height 触发 has_custom_resolution，
-            # 游戏就在这个尺寸的窗口里开（options.txt 里 fullscreen:false 本来就同步强制）。
-            _w, _h = self._windowed_size()
+        if sys.platform == "win32" and self.settings.get("windowed", True):
+            # Windows 默认窗口化启动：给 --width/--height 触发 has_custom_resolution，
+            # 游戏就在固定 1280×720 的窗口里开（options.txt 里 fullscreen:false 本来就同步强制）。
+            # 设置里「默认窗口化启动」可以关掉；不按屏幕分辨率算尺寸。
+            _w, _h = WIN_WINDOWED_SIZE
             _opts["width"], _opts["height"] = _w, _h
         cmd, _merged = build_command(gd_launch, loader_id, java, _opts)
 

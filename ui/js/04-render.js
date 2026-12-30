@@ -213,6 +213,16 @@ function render(st){
     };
   });
 
+  const wd = (st.settings || {}).windowed !== false;
+  [].forEach.call($('windowedSeg').children, b => {
+    b.classList.toggle('on', (b.dataset.v === '1') === wd);
+    b.onclick = async () => {
+      await api.set_windowed(b.dataset.v === '1');
+      const st2 = await api.state();
+      render(st2);
+    };
+  });
+
   const j = st.java || {};
   $('javaHint').innerHTML = j.path
     ? (j.bundled ? '✓ 使用启动器内置 64 位 Java' : '使用系统 Java：<span class="mono">' + j.path + '</span>')

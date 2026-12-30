@@ -36,7 +36,8 @@ class FakeProc:
         return 0
 
 
-def run_launch(settings_game_dir: str, mode_dir: str, platform: str | None = None):
+def run_launch(settings_game_dir: str, mode_dir: str, platform: str | None = None,
+               windowed: bool | None = None):
     """跑一遍 _launch_now，返回 (game_dir, opts)。platform 设了就先切 sys.platform。"""
     seen = {}
 
@@ -53,8 +54,11 @@ def run_launch(settings_game_dir: str, mode_dir: str, platform: str | None = Non
     app_mod.appdata_dir = lambda: "/tmp"
     app_mod.subprocess.Popen = lambda *a, **k: FakeProc()
 
+    _settings = {"game_dir": settings_game_dir, "auto_join": False}
+    if windowed is not None:
+        _settings["windowed"] = windowed
     fake = types.SimpleNamespace(
-        settings={"game_dir": settings_game_dir, "auto_join": False},
+        settings=_settings,
         hw={"cpu_cores": 8, "mem_total_mb": 16384},
         manifest={"modloader": {"type": "neoforge", "version": "21.1.266"},
                   "minecraft": {"version": "1.21.1"}},
@@ -67,7 +71,6 @@ def run_launch(settings_game_dir: str, mode_dir: str, platform: str | None = Non
         emit=lambda *a, **k: None,
         _log=lambda *a, **k: None,
         _bump_launch_count=lambda: None,
-        _windowed_size=lambda: (1280, 720),
     )
     old_platform = sys.platform
     added = []
@@ -98,10 +101,14 @@ print("== 正常模式：仍然是 client（不能把测试目录硬塞给所有
 got, _opts = run_launch("/Users/x/data/client", "/Users/x/data/client")
 check("build_command 用的是 client", got == "/Users/x/data/client", got)
 
-print("== Windows 窗口化启动：win32 传 width/height，其他平台不传 ==")
+print("== Windows 默认窗口化启动：win32 默认传固定 1280×720；设置关掉就不传；其他平台不传 ==")
 _got, opts_win = run_launch("/Users/x/data/client", "/Users/x/data/client", platform="win32")
-check("win32 有 width/height（默认 1280×720）",
+check("win32 默认开启：width/height = 1280×720",
       opts_win.get("width") == 1280 and opts_win.get("height") == 720, opts_win)
+_got, opts_win_off = run_launch("/Users/x/data/client", "/Users/x/data/client",
+                                platform="win32", windowed=False)
+check("win32 windowed=False：不传 width/height",
+      "width" not in opts_win_off and "height" not in opts_win_off, opts_win_off)
 _got, opts_mac = run_launch("/Users/x/data/client", "/Users/x/data/client", platform="darwin")
 check("darwin 不传 width/height", "width" not in opts_mac and "height" not in opts_mac, opts_mac)
 

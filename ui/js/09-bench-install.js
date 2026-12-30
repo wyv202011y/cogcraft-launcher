@@ -124,8 +124,8 @@ async function waitBootDone(){
     let st = await api.bootstrap();
     render(st);
     // booting=true：硬件探测 / 拉清单 / 校验文件正在后台线程里跑。这期间界面只显示
-    // 「正在检查…」，跑完再画完整数据 —— 以前这些是在 WebView2 的 UI 线程上同步做的，
-    // 冷机 / 刚更新完能冻几十秒，玩家看到的就是「启动卡死 / 未响应」。
+    // 「正在检查…」，跑完再画完整数据 —— 以前这些是在 bootstrap() 里同步做的，
+    // 慢网络 / 冷机要等几十秒到几分钟，界面啥也画不出来，玩家看到的就是「启动卡死」。
     if (st && st.booting) {
       const st2 = await waitBootDone();
       if (st2) { st = st2; render(st); }

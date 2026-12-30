@@ -18,27 +18,68 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 
 
 # ────────────────────────── 通用工具 ──────────────────────────
 
+def _kill_tree(p) -> None:
+    """杀掉一个进程连同它的子进程（Windows 用 taskkill /T，POSIX 直接 kill）。"""
+    if p is None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           capture_output=True, timeout=5,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            p.kill()
+    except Exception:
+        pass
+
+
 def _run(cmd: list[str], timeout: float = 8.0) -> str:
-    """执行命令并返回 stdout + stderr。
+    """执行命令并返回 stdout + stderr（stderr 合进 stdout，顺序可能变）。
 
     注意：java -version / -XshowSettings 全部输出到 stderr，只读 stdout 会漏。
+
+    硬墙钟预算（2026-12-30 玩家「启动卡死」）：不用 subprocess.run(timeout=) ——
+    Windows 上它超时后只 kill 直接子进程，再 communicate() 读管道；PowerShell 身后
+    还挂着子进程（WMI 卡住时很常见）占着管道的话，communicate() 会永远等下去。
+    所以改成 Popen + communicate(timeout)：到点 kill 掉整个进程树、连结果都不要了，
+    最坏等 timeout + 1 秒必定返回（拿不到就返回空串，调用方按缺省值兜底）。
     """
-    try:
-        si = None
-        if sys.platform == "win32":
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        p = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
-            startupinfo=si, encoding="utf-8", errors="replace",
-        )
-        return (p.stdout or "") + (p.stderr or "")
-    except Exception:
+    if not cmd:
         return ""
+    box: dict = {"out": "", "proc": None}
+
+    def _work():
+        try:
+            si = None
+            if sys.platform == "win32":
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            p = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                startupinfo=si, encoding="utf-8", errors="replace",
+            )
+            box["proc"] = p
+            try:
+                out, _ = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_tree(p)
+                return
+            box["out"] = out or ""
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_work, daemon=True)
+    t.start()
+    t.join(timeout + 1.0)
+    if t.is_alive():
+        _kill_tree(box.get("proc"))
+        return ""
+    return box.get("out") or ""
 
 
 def total_memory_mb() -> tuple[int | None, int | None]:

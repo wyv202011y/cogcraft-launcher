@@ -1,0 +1,30 @@
+name: sync-gitee
+
+# 把已经发过的某个 GitHub Release 的产物补同步到 Gitee 发行版。
+# 只负责「传包 + 清旧附件 + 匿名验证」，不改 latest.json —— latest.json 是否把 Gitee
+# 排第一位由 deploy_release.py 在发版时自己探测决定（匿名 200/206 才用）。
+# 用途：接 Gitee 分发前补一版（如 v1.2.29-20261230），或某次 Gitee 同步漏了。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 GitHub Release 的 tag（如 v1.2.29-20261230）"
+        required: true
+        type: string
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下载该 tag 的 GitHub Release 产物
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          gh release download "${{ inputs.tag }}" -D dist -R "$GITHUB_REPOSITORY" -p '*.zip' -p 'SHA256SUMS.txt'
+          ls -la dist
+      - name: 同步到 Gitee 发行版
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python3 ci/gitee_release.py --zip-dir dist --tag "${{ inputs.tag }}"

@@ -100,12 +100,8 @@ jobs:
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "${{ secrets.HK2_SSH_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-      - name: 写 latest.json（包由 GitHub Release 托管，站点只放这个几 KB 的入口）
+      - name: 算更新说明
         if: steps.gate.outputs.stable == '1'
-        env:
-          HK2_HOST: ${{ secrets.HK2_HOST }}
-          HK2_USER: ${{ secrets.HK2_USER }}
-          HK2_KEY: /home/runner/.ssh/deploy_key
         run: |
           # 更新说明：优先 release_notes/<tag>.txt（玩家口径，一行一条）；没这个文件才退回
           # 「上一个 tag 以来的提交标题」——所以提交标题也要老老实实写成玩家能看的。
@@ -121,4 +117,17 @@ jobs:
             fi
           fi
           echo "更新说明：$NOTES"
+          echo "NOTES=$NOTES" >> "$GITHUB_ENV"
+      - name: 同步 Gitee 发行版（国内玩家自动更新走 Gitee CDN）
+        if: steps.gate.outputs.stable == '1'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python3 ci/gitee_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" --notes "$NOTES"
+      - name: 写 latest.json（包由 Gitee 发行版 + GitHub Release 托管，站点只放这个几 KB 的入口）
+        if: steps.gate.outputs.stable == '1'
+        env:
+          HK2_HOST: ${{ secrets.HK2_HOST }}
+          HK2_USER: ${{ secrets.HK2_USER }}
+          HK2_KEY: /home/runner/.ssh/deploy_key
+        run: |
           python3 ci/deploy_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" --notes "$NOTES"

@@ -116,10 +116,18 @@ def keep_min_supported() -> str:
         return ""
 
 
-def candidates(asset: str, tag: str, repo: str) -> list[str]:
-    """一个包的候选地址：代理若干个 + GitHub 直连。顺序就是兜底顺序。"""
+def gitee_url(asset: str, tag: str) -> str:
+    """Gitee 发行版附件地址（写法同 GitHub）。匿名能下 = Gitee 仓库是公开的。"""
+    owner = os.environ.get("GITEE_OWNER", "cogcraft")
+    repo = os.environ.get("GITEE_REPO", "cogcraft-launcher")
+    return f"https://gitee.com/{owner}/{repo}/releases/download/{tag}/{asset}"
+
+
+def candidates(asset: str, tag: str, repo: str, gitee: bool = False) -> list[str]:
+    """一个包的候选地址：Gitee 优先（国内 CDN）+ 代理若干个 + GitHub 直连。顺序就是兜底顺序。"""
     gh = f"https://github.com/{repo}/releases/download/{tag}/{asset}"
-    return [p + gh for p in PROXIES] + [gh]
+    head = [gitee_url(asset, tag)] if gitee else []
+    return head + [p + gh for p in PROXIES] + [gh]
 
 
 def main() -> int:
@@ -136,6 +144,7 @@ def main() -> int:
     ap.add_argument("--site-root", default=SITE_ROOT,
                     help="默认线上 client 目录；演练时给 /tmp/xxx")
     ap.add_argument("--no-verify", action="store_true", help="跳过公网自检（仅演练用）")
+    ap.add_argument("--no-gitee", action="store_true", help="不把 Gitee 放进候选（排查用）")
     args = ap.parse_args()
 
     tag = args.tag.strip()
@@ -165,13 +174,23 @@ def main() -> int:
     scp_base = ["scp"] + (["-i", key, "-o", "IdentitiesOnly=yes"] if key else []) + [
         "-o", "StrictHostKeyChecking=accept-new"]
 
-    # 1) 生成元数据（size/sha 从本地产物现算；地址是代理拼接）
+    # 0) Gitee 源能不能匿名下（玩家拿到就是这条路）。匿名拿不到（401/403/404）
+    #    就老实回退代理，不把死地址排第一。
+    use_gitee = False
+    if not args.no_gitee:
+        gw = gitee_url(ASSETS["windows-x64"], tag)
+        gw_code = probe(gw)
+        use_gitee = gw_code in (200, 206)
+        print(f"[release] Gitee 源 {gw} → HTTP {gw_code}，"
+              f"{'放第一位' if use_gitee else '不用（回退代理）'}")
+
+    # 1) 生成元数据（size/sha 从本地产物现算；地址是 Gitee/代理拼接）
     meta_path = os.path.join(args.zip_dir, "latest.json")
     meta_cmd = [sys.executable, "tools/publish_launcher_meta.py",
                 "--zip-dir", args.zip_dir, "--tag", tag,
                 "--version", version, "--channel", "stable", "--out", meta_path]
     for pk, asset in ASSETS.items():
-        meta_cmd += ["--url-override", f"{pk}={candidates(asset, tag, args.repo)[0]}"]
+        meta_cmd += ["--url-override", f"{pk}={candidates(asset, tag, args.repo, use_gitee)[0]}"]
     min_sup = args.min_supported
     if min_sup is None:
         min_sup = "" if args.dry_run else keep_min_supported()
@@ -185,12 +204,12 @@ def main() -> int:
     if not args.dry_run:
         meta = json.load(open(meta_path, encoding="utf-8"))
         for pk, p in (meta.get("platforms") or {}).items():
-            urls = candidates(ASSETS[pk], tag, args.repo)
+            urls = candidates(ASSETS[pk], tag, args.repo, use_gitee)
             p["urls"] = urls
             p["url"] = urls[0]
         json.dump(meta, open(meta_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
         print(f"[release] ✓ latest.json：{version} / {tag} / "
-              f"{len(meta['platforms'])} 个平台 / 每平台 {len(PROXIES) + 1} 条地址")
+              f"{len(meta['platforms'])} 个平台 / 每平台 {len(PROXIES) + 1 + (1 if use_gitee else 0)} 条地址")
 
     if args.dry_run:
         print("[release] dry-run 结束，未改任何线上文件")
@@ -201,15 +220,16 @@ def main() -> int:
     #    但代理通就行，客户端本来也是先走代理。
     for pk, asset in ASSETS.items():
         codes = []
-        for u in candidates(asset, tag, args.repo):
+        cands = candidates(asset, tag, args.repo, use_gitee)
+        for u in cands:
             c = probe(u)
             codes.append(c)
             if c in (200, 206):
                 break
         if not any(c in (200, 206) for c in codes):
-            die(f"{asset} 所有地址都下不了：{list(zip(candidates(asset, tag, args.repo), codes))}")
+            die(f"{asset} 所有地址都下不了：{list(zip(cands, codes))}")
         print(f"[release] ✓ {asset} 可下载（前 {len(codes)} 条里第 {len(codes)} 条通，"
-              f"候选共 {len(PROXIES) + 1} 条）")
+              f"候选共 {len(cands)} 条）")
 
     # 4) 再传那个几 KB 的入口文件
     run(ssh_base + [f"{user}@{host}",

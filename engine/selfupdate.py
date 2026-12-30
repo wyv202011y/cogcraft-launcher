@@ -391,7 +391,7 @@ tasklist /FI "PID eq %PID%" /NH 2>nul | find "%PID%" >nul
 if errorlevel 1 goto exited
 set /a i+=1
 if %i% GEQ __WAIT_EXIT__ goto timeout
-timeout /t 1 /nobreak >nul
+ping -n 2 127.0.0.1 >nul 2>&1
 goto wait_exit
 
 :timeout
@@ -422,7 +422,7 @@ set /a i=0
 if exist "%MARKER%" goto ok
 set /a i+=1
 if %i% GEQ __WAIT_BOOT__ goto boot_timeout
-timeout /t 1 /nobreak >nul
+ping -n 2 127.0.0.1 >nul 2>&1
 goto wait_boot
 
 :boot_timeout
@@ -433,7 +433,7 @@ tasklist /FI "IMAGENAME eq %EXE%" /NH 2>nul | find /I "%EXE%" >nul
 if errorlevel 1 goto rollback
 set /a i+=1
 if %i% GEQ __WAIT_BOOT_HARD__ goto rollback_abandon
-timeout /t 1 /nobreak >nul
+ping -n 2 127.0.0.1 >nul 2>&1
 goto boot_timeout
 
 :bak_fail
@@ -625,9 +625,13 @@ def spawn_script(script: str, argv: list[str]) -> None:
     """把接手脚本拉起来，和当前进程彻底脱钩。"""
     kw = {}
     if os.name == "nt":
-        DETACHED_PROCESS = 0x00000008
+        CREATE_NO_WINDOW = 0x08000000
         CREATE_NEW_PROCESS_GROUP = 0x00000200
-        kw["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # 不能用 DETACHED_PROCESS：它让 cmd 没有控制台，脚本里一跑 console 程序
+        # （tasklist | find "%PID%"、timeout…）就自己新开一个黑窗口 —— 玩家看到的
+        # 「find "28168"」（28168=旧进程 PID）就是这个，会挂在屏幕上直到脚本结束。
+        # CREATE_NO_WINDOW 给 cmd 一个隐藏控制台，子命令全继承它，不弹窗。
+        kw["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
         kw["start_new_session"] = True
     subprocess.Popen(argv, stdin=subprocess.DEVNULL,

@@ -342,6 +342,9 @@ LAN_TIMEOUT = 4.0          # 内网这一跳只给 4 秒，别拖住界面
 # 只是多浪费一次几秒钟的尝试。改这里要跟着发版，所以只在「明显更划算」时才加。
 SITE_MIRROR_BASES = ["http://123.172.175.222:25585"]
 
+#: 国内镜像这一跳最多等多久（秒）。家宽上行小 / 人多时会慢，等它不如早点回主站。
+MIRROR_TIMEOUT = 6.0
+
 _SITE_HOSTS = {"cogcraft.top", "www.cogcraft.top"}
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _CONN_DOWN_ERRNO = {
@@ -390,6 +393,22 @@ def site_mirrors(url: str) -> list[str]:
         if b and b not in out:
             out.append(f"{b}{path}{q}")
     return out
+
+
+def site_try_order(url: str) -> list[str]:
+    """自家站地址的尝试顺序：内网 > 国内镜像（吉林）> 主站（香港）。
+
+    2026-12-30 架构调整（用户拍板）：清单 / 启动器更新元数据这类「一开就要」的小文件，
+    国内镜像当主源（家宽直连、几十 KB 秒到），主站退到兜底 —— 镜像挂了 / 满了 / 家宽
+    IP 变了才回香港主站。不是自家域名就原样返回 [url]（外站有自己的候选机制）。
+    """
+    cands: list[str] = []
+    for m in site_mirrors(url):
+        if m not in cands:
+            cands.append(m)
+    if url not in cands:
+        cands.append(url)
+    return cands
 
 
 def _has_auth_prefix(path: str) -> bool:
@@ -741,14 +760,26 @@ def _req(url: str, timeout: float, method: str = "GET") -> urllib.request.Reques
 
 def get_bytes(url: str, timeout: float = 30.0, retries: int = 3,
               ok_codes: tuple[int, ...] = (200, 206)) -> bytes:
-    """取一个 URL 的内容（小文件/JSON 用）。公网连不上时改走内网再试一次。"""
-    try:
-        return _get_bytes(url, timeout, retries, ok_codes)
-    except Exception as e:
-        alt = lan_site_url(url)
-        if not alt or not _conn_down(e):
-            raise
+    """取一个 URL 的内容（小文件/JSON 用）。
+
+    自家域名按 site_try_order 走：内网 → 国内镜像（吉林）→ 主站（香港）。
+    镜像先试、失败自动退主站；镜像只给较短时间（家宽上行小、人多了会慢，
+    与其干等不如尽早回主站）。
+    """
+    last: Exception | None = None
+    for u in site_try_order(url):
+        primary = (u == url)
+        try:
+            return _get_bytes(u, timeout if primary else min(timeout, MIRROR_TIMEOUT),
+                              retries if primary else 1, ok_codes)
+        except Exception as e:
+            last = e
+    # 全都不通才走内网兜底（服主在家调试用，普通玩家这里直接 None）
+    alt = lan_site_url(url)
+    if alt and last is not None and _conn_down(last):
         return _get_bytes(alt, min(timeout, LAN_TIMEOUT), 1, ok_codes)
+    assert last is not None
+    raise last
 
 
 def get_bytes_pooled(url: str, timeout: float = 30.0, retries: int = 3,
@@ -812,15 +843,28 @@ def _get_bytes(url: str, timeout: float = 30.0, retries: int = 3,
 
 def get_conditional(url: str, timeout: float = 20.0, etag: str = "",
                     last_modified: str = "", retries: int = 2) -> dict:
-    """带 If-None-Match / If-Modified-Since 的 GET；公网连不上时改走内网再试一次。"""
-    try:
-        return _get_conditional(url, timeout, etag, last_modified, retries)
-    except Exception as e:
-        alt = lan_site_url(url)
-        if not alt or not _conn_down(e):
-            raise
+    """带 If-None-Match / If-Modified-Since 的 GET。
+
+    自家域名同样走 site_try_order（内网 → 国内镜像 → 主站）。镜像那跳**不带 ETag**
+    （nginx 和 OLS 的 ETag 算法不同，带过去永远对不上、每次都白下 227KB），
+    只带 If-Modified-Since —— rsync 会保留 mtime，这个跨服务器是通用的。
+    """
+    last: Exception | None = None
+    for u in site_try_order(url):
+        primary = (u == url)
+        try:
+            if primary:
+                return _get_conditional(u, timeout, etag, last_modified, retries)
+            return _get_conditional(u, min(timeout, MIRROR_TIMEOUT), "",
+                                    last_modified, 1)
+        except Exception as e:
+            last = e
+    alt = lan_site_url(url)
+    if alt and last is not None and _conn_down(last):
         # 内网这一跳不带条件头：换源后 ETag 对不上，带了只会多一次白跑
         return _get_conditional(alt, min(timeout, LAN_TIMEOUT), "", "", 1)
+    assert last is not None
+    raise last
 
 
 def _get_conditional(url: str, timeout: float = 20.0, etag: str = "",

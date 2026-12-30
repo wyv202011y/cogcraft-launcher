@@ -55,6 +55,28 @@ def main() -> int:
             check('if not exist "%TARGET%\\%EXE%" goto rollback_fail' in body,
                   "搬回后确认 exe 还在才拉起")
             check("if %i% GEQ 60 goto timeout" in body, "等旧进程退出仍是 60 秒")
+            check("timeout /t" not in body and "ping -n 2 127.0.0.1" in body,
+                  "睡 1 秒用 ping（stdin=NUL 时 timeout.exe 会立刻报错，循环=空转）")
+
+            # spawn_script：必须 CREATE_NO_WINDOW，不能 DETACHED_PROCESS
+            # （DETACHED_PROCESS 让 cmd 没控制台，里面的 tasklist|find 会自己开一个
+            #  黑窗 —— 玩家看到的「find "28168"」窗口）
+            cap = {}
+            real_popen = su.subprocess.Popen
+            class _FakeOS:
+                name = "nt"
+                path = os.path
+            real_os = su.os
+            su.os = _FakeOS
+            su.subprocess.Popen = lambda argv, **kw: cap.update(kw)
+            try:
+                su.spawn_script(path, ["cmd", "/c", path])
+            finally:
+                su.subprocess.Popen = real_popen
+                su.os = real_os
+            fl = cap.get("creationflags", 0)
+            check(bool(fl & 0x08000000), "spawn_script 带 CREATE_NO_WINDOW（隐藏控制台）")
+            check(not (fl & 0x00000008), "spawn_script 不用 DETACHED_PROCESS（那会弹黑窗）")
     finally:
         su.sys.platform = old_platform
 

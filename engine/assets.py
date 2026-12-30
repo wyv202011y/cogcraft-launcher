@@ -18,9 +18,13 @@ CTX = None
 
 
 def _get(url, timeout=30, retries=3):
-    """取远程内容。实现收敛在 net.py（IPv4 优先 + 退避重试）。"""
+    """取远程内容。实现收敛在 net.py（IPv4 优先 + 退避重试 + 连接复用）。
+
+    3913 个资源对象每个只有几十~几百 KB，如果每次都新建 TLS 连接，
+    光握手就占掉大半时间；走 pooled 版本复用 keep-alive 连接。
+    """
     import net
-    return net.get_bytes(url, timeout=timeout, retries=retries)
+    return net.get_bytes_pooled(url, timeout=timeout, retries=retries)
 
 
 def ensure_asset_index(mc_version, game_dir, version_json=None):
@@ -52,7 +56,7 @@ def ensure_asset_index(mc_version, game_dir, version_json=None):
     return idx_id, json.loads(open(idx_path).read())
 
 
-def download_objects(objects, game_dir, workers=16, progress=None):
+def download_objects(objects, game_dir, workers=32, progress=None):
     """并发下载所有 asset 对象"""
     obj_root = os.path.join(game_dir, "assets", "objects")
     os.makedirs(obj_root, exist_ok=True)

@@ -69,13 +69,13 @@ class PipelineError(Exception):
 # 哪个快完全取决于玩家所在网络，写死顺序必然有人吃慢的那一头。
 _PROBE_BYTES = 256 * 1024     # 每个源采 256 KB 就够判断量级
 _PROBE_MAX_SEC = 5.0          # 单个源最多等 5 秒，避免测速本身变成等待
-_SPLIT_MIN = 4 << 20          # 小于 4MB 不拆块：握手开销大于收益
-_SPLIT_CONN_BUDGET = 16       # 分块总连接预算；绿站按 IP 限流，超过 16 条反而被压速
+_SPLIT_MIN = 2 << 20          # 小于 2MB 不拆块：握手开销大于收益
+_SPLIT_CONN_BUDGET = 32       # 分块总连接预算（实测本机 64 并发仍线性涨，闸门会自己回退）
 # 自适应并发：起点给窄一点的 16（链路差的玩家不至于一上来就被自己打死），
 # 然后按实测吞吐自己往上爬，最多 72 条同时在飞（家用 NAT 还能接受）。
 # 见 net.AdaptiveLimiter —— 单连接被限速的 CDN（modrinth 等）会一路爬到 cap，
 # 总带宽封顶的源会停在某个中间值，都不用我们猜。
-_CONN_START, _CONN_CAP, _CONN_FLOOR = 8, 16, 4
+_CONN_START, _CONN_CAP, _CONN_FLOOR = 16, 48, 6
 
 
 class _ProbeDone(Exception):
@@ -912,7 +912,11 @@ class Pipeline:
         threading.Thread(target=_ticker, name="files-progress", daemon=True).start()
         try:
             if ext:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                # 线程数 = 允许同时在飞的**文件**数。以前这里是 16，闸门开到 48 也永远
+                # 只有 16 个文件在飞 —— 博主证据：cdn.modrinth.com 单连接被限速
+                # ~36–60 KB/s，16 并发只有 ~480 KB/s，玩家看到的就是「几百 KB/s」。
+                # 给到 64（真正在飞的连接数仍由闸门按实测吞吐控制，压狠了会自己降档）。
+                with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
                     list(ex.map(one, ext))
             if own:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:

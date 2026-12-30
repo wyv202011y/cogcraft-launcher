@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import os
+import base64
 import shutil
 import stat
 import subprocess
@@ -37,15 +38,9 @@ MAC_BUNDLE_NAME = "cogcraft.app"
 WIN_DIR_NAME = "cogcraft"
 WIN_EXE_NAME = "cogcraft.exe"
 
-# 脚本等旧进程消失的上限、等新版本自报启动成功的上限（秒）
-# 启动标记要等界面加载完、JS↔Python 桥打通才写（app.bootstrap 末尾），而界面那侧
-# 等桥接本身就给 60 秒（ui/js/09-bench-install.js），再加上冷机 WebView2 启动、
-# 硬件探测（PowerShell 最长 25s）、拉清单（最坏 2×15s）—— 45 秒根本不够，
-# 慢一点就会被误判成「新版没起来」而回滚（2026-12-30 用户反馈「自动更新不稳定」）。
+# 脚本等旧进程消失的上限（秒）。更新完不自动拉起新版、不等启动标记 ——
+# 玩家自己重新打开（和 macOS 那套已跑稳的流程一致）。
 WAIT_EXIT_SEC = 60
-WAIT_BOOT_SEC = 180
-# 超时后如果新版进程还活着，再宽限这么久才放弃回滚（只等不删目录）
-WAIT_BOOT_GRACE_SEC = 120
 
 
 # ────────────────────────── 环境判定 ──────────────────────────
@@ -242,34 +237,6 @@ def unpack(zip_path: str, root: str) -> str:
     return extracted
 
 
-# ────────────────────────── 启动标记（判断新版真的活了）──────────────────────────
-
-def marker_path(state_dir: str, version: str) -> str:
-    """新版本启动成功后会写这个文件；替换脚本等它出现才认为成功。
-
-    只靠「进程存在」判断不可靠 —— 进程可能起来了但界面是白的、或者刚起就崩。
-    """
-    return os.path.join(state_dir, "update-check", f"started-{version}.ok")
-
-
-def write_start_marker(state_dir: str, version: str) -> None:
-    """新版本启动时调用：留下「我这个版本活着」的证据。"""
-    try:
-        p = marker_path(state_dir, version)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(f"{version}\n{int(time.time())}\n{os.getpid()}\n")
-    except Exception:
-        pass
-
-
-def clear_start_marker(state_dir: str, version: str) -> None:
-    try:
-        os.remove(marker_path(state_dir, version))
-    except OSError:
-        pass
-
-
 # ────────────────────────── 接手脚本 ──────────────────────────
 
 _BASH_TMPL = r"""#!/bin/bash
@@ -371,13 +338,14 @@ exit 0
 """
 
 _BAT_TMPL = r"""@echo off
-rem 由 cogcraft 启动器自动生成，唯一职责：等旧进程退出 → 换目录 → 拉起新版 → 验证 → 必要时回滚。
+rem 由 cogcraft 启动器自动生成，唯一职责：等旧进程退出 → 换目录 → 弹框让玩家自己重新打开。
+rem 对齐 macOS 那套已跑稳的流程：不自动拉起新版、不等启动标记、不自动回滚。
+rem 备份留到下次启动由 cleanup_leftovers() 清（新版万一起不来，回滚点还在）。
 setlocal
 set "LOG=__LOG__"
 set "TARGET=__TARGET__"
 set "NEW=__NEW__"
 set "BAK=__BAK__"
-set "MARKER=__MARKER__"
 set "PID=__PID__"
 set "EXE=__EXE__"
 
@@ -401,7 +369,7 @@ exit /b 1
 :exited
 echo 旧进程已退出 >> "%LOG%"
 
-rem 2) 旧版本改名当备份（同卷 rename）
+rem 2) 旧版本改名当备份（同卷 rename 是瞬时的）
 if exist "%BAK%" rmdir /s /q "%BAK%"
 if not exist "__BAKDIR__" mkdir "__BAKDIR__"
 move "%TARGET%" "%BAK%" >nul 2>&1
@@ -414,39 +382,17 @@ if errorlevel 1 goto rollback
 rem 3.5) Windows 不搬数据：用户数据在 %APPDATA%\cogcraft，本来就不在安装目录里，
 rem      整目录替换碰不到它。（macOS 才需要搬，那边数据在 app 内部。）
 
-rem 4) 拉起新版，等它自报启动成功
-if exist "%MARKER%" del /q "%MARKER%"
-start "" "%TARGET%\%EXE%"
-set /a i=0
-:wait_boot
-if exist "%MARKER%" goto ok
-set /a i+=1
-if %i% GEQ __WAIT_BOOT__ goto boot_timeout
-ping -n 2 127.0.0.1 >nul 2>&1
-goto wait_boot
-
-:boot_timeout
-rem 超时先别急着回滚：新进程可能只是还在加载（WebView2 冷启动/硬件探测/拉清单）。
-rem 进程还活着就继续等，最多到 __WAIT_BOOT_HARD__；进程没了才说明真的没起来。
-if exist "%MARKER%" goto ok
-tasklist /FI "IMAGENAME eq %EXE%" /NH 2>nul | find /I "%EXE%" >nul
-if errorlevel 1 goto rollback
-set /a i+=1
-if %i% GEQ __WAIT_BOOT_HARD__ goto rollback_abandon
-ping -n 2 127.0.0.1 >nul 2>&1
-goto boot_timeout
+rem 4) 不自动拉起新版：弹框告诉玩家自己重新打开（和 macOS 一样）。
+echo 更新成功（已就位），等待用户重新打开；备份留待下次启动清理 >> "%LOG%"
+__NOTIFY_OK__
+exit /b 0
 
 :bak_fail
 echo 备份旧版本失败，中止（启动器未改动） >> "%LOG%"
 exit /b 1
 
-:ok
-echo 更新成功，新版本已正常启动；清理备份 >> "%LOG%"
-rmdir /s /q "%BAK%" >nul 2>&1
-exit /b 0
-
 :rollback
-echo 新版未启动成功，回滚 >> "%LOG%"
+echo 新版就位失败，回滚 >> "%LOG%"
 rem 回滚前先确认没有在跑的 cogcraft.exe —— 有进程占着就删不干净，
 rem 目录删一半等于把启动器弄坏（1.2.27 之前「自动更新后客户端打不开」就是这个）。
 tasklist /FI "IMAGENAME eq %EXE%" /NH 2>nul | find /I "%EXE%" >nul
@@ -456,11 +402,11 @@ if exist "%TARGET%" goto rollback_fail
 move "%BAK%" "%TARGET%" >nul 2>&1
 if errorlevel 1 goto rollback_fail
 if not exist "%TARGET%\%EXE%" goto rollback_fail
-start "" "%TARGET%\%EXE%"
+__NOTIFY_FAIL__
 exit /b 1
 
 :rollback_abandon
-echo 新版进程仍在运行但没写启动标记，放弃回滚（目录未动） >> "%LOG%"
+echo 新版进程仍在运行，放弃回滚（目录未动） >> "%LOG%"
 exit /b 1
 
 :rollback_fail
@@ -488,6 +434,20 @@ KEEP_DIRS_MAC = (
     os.path.join("Contents", "Frameworks", "data"),
     os.path.join("Contents", "Resources", "data"),
 )
+
+
+def _win_notify(text: str, title: str = "CogCraft 更新") -> str:
+    """Windows 上从 .bat 弹一个消息框（更新完让玩家自己重新打开，得有个交代）。
+
+    用 PowerShell 的 WPF MessageBox，整条命令 base64 传（-EncodedCommand，UTF-16LE）：
+    .bat 文件是 UTF-8，直接往 cmd 里写中文会按控制台代码页（936）解出乱码；
+    base64 全是 ASCII，没这个问题。非 ASCII 文案一律走这里。
+    """
+    safe = text.replace("'", "''").replace("\r", "").replace("\n", " ")
+    ps = ("Add-Type -AssemblyName PresentationFramework; "
+          f"[System.Windows.MessageBox]::Show('{safe}','{title}') | Out-Null")
+    b64 = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -NonInteractive -Sta -EncodedCommand {b64} >nul 2>&1"
 
 
 def keep_dirs_for(root: str, data_dir: str) -> list[str]:
@@ -563,12 +523,11 @@ def build_script(root: str, state_dir: str, version: str, pid: int | None = None
                  keep_dirs=None) -> tuple[str, list[str]]:
     """生成接手脚本，返回 (脚本路径, 启动它的命令行)。
 
-    脚本写在 staging 的同级目录里（同卷），由调用方用 start_new_session / DETACHED
-    拉起，然后主进程立刻退出。
+    脚本写在 staging 的同级目录里（同卷），由调用方用 start_new_session /
+    CREATE_NO_WINDOW 拉起，然后主进程立刻退出。
     """
     staged = staging_path(root)
     backup = backup_path(root)
-    marker = marker_path(state_dir, version)
     pid = int(pid or os.getpid())
     log = os.path.join(state_dir, "update.log")
 
@@ -589,9 +548,9 @@ def build_script(root: str, state_dir: str, version: str, pid: int | None = None
         body = _BASH_TMPL
         for k, v in {
             "__LOG__": _q(log), "__TARGET__": _q(root), "__NEW__": _q(staged),
-            "__BAK__": _q(backup), "__MARKER__": _q(marker), "__PID__": str(pid),
+            "__BAK__": _q(backup), "__PID__": str(pid),
             "__APP__": _q(version),
-            "__WAIT_EXIT__": str(WAIT_EXIT_SEC), "__WAIT_BOOT__": str(WAIT_BOOT_SEC),
+            "__WAIT_EXIT__": str(WAIT_EXIT_SEC),
             "__KEEP_BLOCK__": keep_block,
         }.items():
             body = body.replace(k, v)
@@ -604,15 +563,16 @@ def build_script(root: str, state_dir: str, version: str, pid: int | None = None
     # Windows
     logdir = os.path.dirname(log)
     bakdir = os.path.dirname(backup)
+    app = version or "新版本"
     body = _BAT_TMPL
     for k, v in {
         "__LOG__": _winq(log), "__LOGDIR__": _winq(logdir),
         "__TARGET__": _winq(root), "__NEW__": _winq(staged),
         "__BAK__": _winq(backup), "__BAKDIR__": _winq(bakdir),
-        "__MARKER__": _winq(marker), "__PID__": str(pid),
-        "__EXE__": WIN_EXE_NAME,
-        "__WAIT_EXIT__": str(WAIT_EXIT_SEC), "__WAIT_BOOT__": str(WAIT_BOOT_SEC),
-        "__WAIT_BOOT_HARD__": str(WAIT_BOOT_SEC + WAIT_BOOT_GRACE_SEC),
+        "__PID__": str(pid), "__EXE__": WIN_EXE_NAME,
+        "__WAIT_EXIT__": str(WAIT_EXIT_SEC),
+        "__NOTIFY_OK__": _win_notify(f"CogCraft 已更新到 {app}。请重新打开应用。"),
+        "__NOTIFY_FAIL__": _win_notify("CogCraft 更新未完成，已恢复到旧版本。请重新打开应用。"),
     }.items():
         body = body.replace(k, v)
     path = os.path.join(os.path.dirname(staged), "update.bat")

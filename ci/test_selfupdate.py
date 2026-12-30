@@ -205,7 +205,8 @@ def main() -> int:
 
     ver_txt = open(os.path.join(root, "Contents", "version.txt")).read()
     ck("目录已换成新版", ver_txt == "NEW", f"version.txt={ver_txt}")
-    ck("没有自动拉起新版（没写启动标记）", not os.path.exists(su.marker_path(state, "1.0.8")))
+    ck("没有自动拉起新版（日志里只说『等待用户重新打开』）",
+       "等待用户重新打开" in open(os.path.join(state, "update.log"), encoding="utf-8").read())
     ck("备份留着当回滚点（下次启动由 cleanup_leftovers 清）",
        os.path.isdir(su.backup_path(root)))
     log = open(os.path.join(state, "update.log"), encoding="utf-8").read()

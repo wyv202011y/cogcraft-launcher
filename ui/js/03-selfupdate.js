@@ -37,7 +37,7 @@ async function doPrepareUpdate(){
 async function doApplyUpdate(){
   try {
     const r = await api.apply_update();
-    if (r && r.ok){ toast('正在重启完成更新…'); return; }
+    if (r && r.ok){ toast('正在退出并更新，完成后请重新打开启动器…'); return; }
     toast((r && r.error) || '无法完成更新，请稍后重试或到官网手动下载');
   } catch (e) { toast('更新失败：' + e); }
 }
@@ -55,7 +55,8 @@ function renderUpdate(u){
   const F = (u && u.files) || {};
   const filesPending = (Number(F.changed) || 0) + (Number(F.removed) || 0);
 
-  // ① 启动器本体有新版本：点一下就在启动器内下载、替换自己、自动重启，
+  // ① 启动器本体有新版本：点一下就在启动器内下载、替换自己、自动退出，
+  //    更新完弹框让玩家自己重新打开（不自动拉起 —— 和 macOS 同一套，稳）。
   //    不再把人踢去浏览器手动下包（那一步正是玩家最烦的）。
   chip.classList.remove('ready', 'busy');
   if (L.available){
@@ -66,8 +67,8 @@ function renderUpdate(u){
     if (su.phase === 'applying'){
       chip.hidden = false;
       chip.classList.add('busy');
-      chip.textContent = '⟳ 正在重启…';
-      chip.title = '启动器正在退出并替换文件，完成后会自动打开';
+      chip.textContent = '⟳ 正在更新…';
+      chip.title = '启动器正在退出并替换文件，完成后请重新打开';
       chip.onclick = null;
       return;
     }
@@ -76,9 +77,9 @@ function renderUpdate(u){
     if (su.ready && sameVer){
       chip.hidden = false;
       chip.classList.add('ready');
-      chip.textContent = '⟳ 重启完成更新';
-      chip.title = '新版本 ' + (su.version || '') + ' 已下载并校验通过，点一下重启完成更新。'
-                 + '你的设置、存档路径、证书都会保留。';
+      chip.textContent = '⟳ 更新并退出';
+      chip.title = '新版本 ' + (su.version || '') + ' 已下载并校验通过，点一下就会退出并替换文件，'
+                 + '完成后请手动重新打开一次。你的设置、存档路径、证书都会保留。';
       chip.onclick = doApplyUpdate;
       return;
     }
@@ -113,7 +114,7 @@ function renderUpdate(u){
     chip.textContent = (L.mandatory ? '↑ 必须更新到 ' : '↑ 有新版本 ') + (L.latest || '');
     chip.title = '点一下在启动器内直接更新'
                + (mb ? ('（约 ' + mb + 'MB）') : '')
-               + '：下载 → 校验 → 重启完成，不用去官网手动下包';
+               + '：下载 → 校验 → 退出替换 → 手动重新打开一次，不用去官网手动下包';
     chip.onclick = doPrepareUpdate;
     return;
   }

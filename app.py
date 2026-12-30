@@ -481,23 +481,13 @@ class Api:
             界面同时轮询 boot_status() 兜底（macOS 后台 evaluate_js 会被静默丢）
         """
         try:
-            try:
-                self._boot_java = find_java(self.settings)
-            except Exception:
-                self._boot_java = None
-            st = self.state()
-            st["booting"] = not self._booted
-            self._start_boot_heavy()
-            return st
-        finally:
-            # 走到这里说明界面已经加载、JS↔Python 桥通了 —— 这才是「这版真的能用」。
-            # 上一轮如果是在自更新，接手脚本正等着这个标记来判断要不要回滚，
-            # 所以必须放在界面真正起来之后写，不能放进程启动那一瞬间。
-            # 用 finally：后面半段就算抛异常，标记也照写（不然会被误判成「新版没起来」）。
-            try:
-                selfupdate_mod.write_start_marker(userdata_dir(), VERSION)
-            except Exception:
-                pass
+            self._boot_java = find_java(self.settings)
+        except Exception:
+            self._boot_java = None
+        st = self.state()
+        st["booting"] = not self._booted
+        self._start_boot_heavy()
+        return st
 
     def _start_boot_heavy(self) -> None:
         """启动时的重活丢后台线程（只起一次）。"""
@@ -510,8 +500,7 @@ class Api:
             try:
                 self.hw = self._detect_hardware_cached(self._boot_java)
             except Exception as e:
-                # 探测异常不许把启动炸掉：那样自更新脚本等不到「启动标记」，
-                # 会把一版好好的新版回滚掉（Windows 上 PowerShell 探测超时就是这个）。
+                # 探测异常不许把启动炸掉（Windows 上 PowerShell 探测超时历史上就炸过）。
                 self._log(f"[hw] 硬件探测失败，按空报告继续：{e}")
                 self.hw = {}
             try:
@@ -1185,7 +1174,7 @@ class Api:
         return dict(self.su_state)
 
     def apply_update(self) -> dict:
-        """点「立即重启更新」：写接手脚本 → 拉起来 → 本进程退出。
+        """点「更新并退出」：写接手脚本 → 拉起来 → 本进程退出；更新完由脚本弹框让玩家自己重开。
 
         这里绝不自己做替换：进程没法安全地替换自己（Windows 会锁文件，
         macOS 上正在用的资源在 app 内部）。交给外部脚本，它等我们退出后再动手。
@@ -1210,7 +1199,7 @@ class Api:
         except Exception as e:
             self._log(f"[selfupdate] 拉起更新脚本失败: {e}")
             return {"ok": False, "error": str(e)}
-        self.su_state.update({"phase": "applying", "text": "正在重启完成更新…"})
+        self.su_state.update({"phase": "applying", "text": "正在退出并更新，完成后请重新打开启动器…"})
         self.emit("selfupdate", dict(self.su_state))
         self._log(f"[selfupdate] 已交给接手脚本 {script}，本进程退出")
         # 给界面 1 秒把提示画出来，然后硬退出（不跑 atexit，别让清理逻辑拖住脚本）

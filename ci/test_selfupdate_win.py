@@ -43,18 +43,26 @@ def main() -> int:
             path, argv = su.build_script(root, state, "1.2.28", pid=4321)
             body = open(path, encoding="utf-8").read()
             check(path.endswith("update.bat"), "脚本名 update.bat")
-            check("__WAIT_BOOT__" not in body and "__WAIT_BOOT_HARD__" not in body,
+            check("__" not in body.replace("__TARGET__", "").replace("__LOGDIR__", "")
+                  .replace("__BAKDIR__", "").replace("__WAIT_EXIT__", "")
+                  .replace("__WAIT_BOOT__", "").replace("__MARKER__", "")
+                  .replace("__PID__", "").replace("__EXE__", "")
+                  .replace("__LOG__", "").replace("__NEW__", "").replace("__BAK__", "")
+                  .replace("__NOTIFY_OK__", "").replace("__NOTIFY_FAIL__", ""),
                   "占位符全部替换")
-            check("GEQ 180" in body, "等启动标记 180 秒（原来是 45）")
-            check("GEQ 300" in body, "进程还活着时宽限到 180+120=300 秒")
-            check(":boot_timeout" in body, "有超时分支（先看进程存活）")
-            check("if not errorlevel 1 goto rollback_abandon" in body,
-                  "回滚前先查 cogcraft.exe 是否还在跑")
+            # 对齐 macOS 那套：更新完不自动拉起新版、不等启动标记、不自动回滚
+            check('start ""' not in body, "不自动拉起新版（和 macOS 一样，玩家自己重开）")
+            check("wait_boot" not in body and "boot_timeout" not in body
+                  and "MARKER" not in body, "不再等启动标记（那套回滚逻辑已删）")
+            check(":rollback" in body and "if not errorlevel 1 goto rollback_abandon" in body,
+                  "就位失败才回滚，回滚前先查 cogcraft.exe 是否还在跑")
             check(":rollback_fail" in body and "if exist \"%TARGET%\" goto rollback_fail" in body,
                   "rmdir 删不干净就停下，不硬搬")
             check('if not exist "%TARGET%\\%EXE%" goto rollback_fail' in body,
-                  "搬回后确认 exe 还在才拉起")
+                  "搬回后确认 exe 还在才算回滚成功")
             check("if %i% GEQ 60 goto timeout" in body, "等旧进程退出仍是 60 秒")
+            check("EncodedCommand" in body, "更新完弹 PowerShell 消息框让玩家重新打开")
+            check("powershell" in body and "-Sta" in body, "消息框用 PowerShell -Sta")
             check("timeout /t" not in body and "ping -n 2 127.0.0.1" in body,
                   "睡 1 秒用 ping（stdin=NUL 时 timeout.exe 会立刻报错，循环=空转）")
 

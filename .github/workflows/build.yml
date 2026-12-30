@@ -118,11 +118,13 @@ jobs:
           fi
           echo "更新说明：$NOTES"
           echo "NOTES=$NOTES" >> "$GITHUB_ENV"
-      - name: 同步 Gitee 发行版（国内玩家自动更新走 Gitee CDN）
+      - name: 同步 Gitee 发行版（HK2 代传：runner 直传 Gitee 实测 10+ 分钟传不完）
         if: steps.gate.outputs.stable == '1'
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-        run: python3 ci/gitee_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" --notes "$NOTES"
+        run: |
+          # HK2 拉 GitHub 有 6MB/s，HK2→Gitee 约 4 分钟；脚本和 token 都在 HK2 的 /root 下
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+            "${{ secrets.HK2_USER }}@${{ secrets.HK2_HOST }}" \
+            "bash /root/gitee-sync.sh '$GITHUB_REF_NAME'"
       - name: 写 latest.json（包由 Gitee 发行版 + GitHub Release 托管，站点只放这个几 KB 的入口）
         if: steps.gate.outputs.stable == '1'
         env:

@@ -13,8 +13,9 @@ Gitee 社区版的硬限制 / 坑：
     · 仓库必须公开，否则匿名下载 403（玩家拿不到）
     · 网关偶发 502/503 → 每个请求都带重试
 
-用法（CI 的 deploy job 里、deploy_release.py 之前）：
-    python3 ci/gitee_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" --notes "$NOTES"
+用法（2026-12-30 起在 HK2 上由 /root/gitee-sync.sh 调 —— GitHub runner 直传 Gitee
+跨境慢到 10+ 分钟都传不完，HK2 拉 GitHub 6MB/s、传 Gitee 约 4 分钟）：
+    GITEE_TOKEN=$(cat /root/gitee.token) python3 /root/gitee_release.py --zip-dir <dir> --tag <tag>
 环境变量：
     GITEE_TOKEN   必填 —— Gitee 私人令牌（设置 → 私人令牌，勾 projects）
     GITEE_OWNER   默认 cogcraft

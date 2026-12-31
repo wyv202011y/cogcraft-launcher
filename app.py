@@ -48,7 +48,7 @@ import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.38"
+VERSION = "1.2.39"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -1797,6 +1797,7 @@ class Api:
         desk = os.path.join(home, "Desktop")
         fname = f"cogcraft-资源包-{vid}-{time.strftime('%Y%m%d')}.zip"
         self._log(f"[bundle] 导出请求：变体 {vid}，弹保存框…")
+        t_dlg = time.time()
         try:
             picked = self._dialog(lambda: self.win.create_file_dialog(
                 dlg, directory=desk if os.path.isdir(desk) else home,
@@ -1809,13 +1810,30 @@ class Api:
             if not os.path.isdir(desk):
                 return {"error": f"打不开保存对话框：{e}"}
             path = os.path.join(desk, fname)
+            res = self._export_bundle_now(vid, path)
+            res["desktop_fallback"] = True
+            return res
         else:
             if not picked:
-                self._log("[bundle] 保存框返回空（要么点了取消，要么被 pywebview 吞成了 None）")
+                dt = time.time() - t_dlg
+                if dt < 1.0:
+                    # 1 秒内就回 None：不可能是人点的取消，是弹框被 pywebview 吞了
+                    # （macOS / 无窗口环境常见）。这时直接存桌面，别静默。
+                    self._log(f"[bundle] 保存框 {dt:.2f}s 就返回空（没弹出来），改存桌面")
+                    if not os.path.isdir(desk):
+                        return {"error": "保存对话框没有弹出来"}
+                    path = os.path.join(desk, fname)
+                    res = self._export_bundle_now(vid, path)
+                    res["desktop_fallback"] = True
+                    return res
+                self._log("[bundle] 保存框返回空（玩家点了取消）")
                 return {"cancel": True}
             path = str(picked[0] if isinstance(picked, (list, tuple)) else picked)
             if not path.lower().endswith(".zip"):
                 path += ".zip"
+        return self._export_bundle_now(vid, path)
+
+    def _export_bundle_now(self, vid: str, path: str) -> dict:
         self._log(f"[bundle] 开始打包 → {path}")
         res = bundle_mod.export_bundle(self.game_dir(), self.effective_manifest() or {},
                                        vid, path)
@@ -2346,26 +2364,11 @@ class Api:
 
         form = self._ui_form()
         if form is None:
-            # macOS 没有 winforms（_ui_form 恒为 None）。Cocoa 的对话框必须回主线程：
-            # pywebview 的 cocoa.create_file_dialog 是从桥线程直接调 AppKit 的，
-            # 后台线程里跑 NSSavePanel 会被吞成 None（界面表现：点了没反应）。
-            if sys.platform == "darwin":
-                try:
-                    from PyObjCTools import AppHelper
-                    done = threading.Event()
-
-                    def _run_mac():
-                        try:
-                            _wrapped()
-                        finally:
-                            done.set()
-
-                    AppHelper.callAfter(_run_mac)
-                    if not done.wait(timeout):
-                        return None, RuntimeError("主线程没在超时内回应")
-                    return box.get("v"), box.get("e")
-                except Exception as e:
-                    return None, e
+            # 非 Windows（macOS）：**必须就地把 fn 跑在当前（桥/任务）线程上**。
+            # pywebview 的 cocoa.create_file_dialog 自己会 AppHelper.callAfter 到主线程
+            # 再 semaphore.acquire() 等结果 —— 它本来就要求从后台线程调。
+            # 2026-12-31 1.2.38 一度试着「先 callAfter 回主线程再弹」→ 主线程自己
+            # acquire 那把 semaphore，对话框永远跑不到 → 主线程死锁，玩家看到彩虹棒棒糖。
             _wrapped()
             return box.get("v"), box.get("e")
         try:

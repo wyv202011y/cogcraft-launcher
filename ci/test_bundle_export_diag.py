@@ -33,10 +33,18 @@ print("== 2) 保存框打不开 → 改存桌面，不静默")
 check("异常分支改存桌面", "[bundle] 保存框打不开" in src and "path = os.path.join(desk, fname)" in src)
 check("error 分支仍保留", 'return {"error": f"打不开保存对话框：{e}"}' in src)
 
-print("== 3) macOS 弹框回主线程")
-check("_run_on_window_thread 里有 darwin 分支 + AppHelper.callAfter",
-      'sys.platform == "darwin"' in src and "AppHelper.callAfter" in src and "PyObjCTools" in src)
+print("== 3) macOS 弹框不许自己路由主线程（pywebview cocoa 自己 callAfter + semaphore）")
+check("app.py 里不再用 AppHelper.callAfter（1.2.38 那次导致主线程自锁 → 彩虹棒棒糖）",
+      "AppHelper.callAfter(" not in src and "PyObjCTools" not in src)
+check("注释里记下死锁原因", "semaphore" in src and "棒棒糖" in src)
 check("_dialog 失败留痕", "[dialog] 窗口线程弹框失败" in src)
+check("保存框 1 秒内回空 → 按没弹出来处理，改存桌面",
+      "保存框 {dt:.2f}s 就返回空" in src and 'res["desktop_fallback"] = True' in src)
+check("JS toast 带路径 + 兜底提示",
+      "r.path || r.name" in open(os.path.join(ROOT, "ui/js/02-events.js"),
+                                  encoding="utf-8").read()
+      and "desktop_fallback" in open(os.path.join(ROOT, "ui/js/02-events.js"),
+                                     encoding="utf-8").read())
 
 print("== 4) 入口仍是后台任务（不压桥线程）")
 check("export_resource_pack 走 _start_job", 'self._start_job("bundle_export"' in src)

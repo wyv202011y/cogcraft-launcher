@@ -255,7 +255,8 @@ async function bundleExport(){
     const r = await api.export_resource_pack();
     if (r && r.cancel) return;
     if (!r || r.error){ toast((r && r.error) || '导出失败'); return; }
-    toast('资源包已导出：' + (r.name || '') + '（' + (r.files || 0) + ' 个文件）');
+    toast('资源包已导出：' + (r.path || r.name || '') + '（' + (r.files || 0) + ' 个文件）'
+      + (r.desktop_fallback ? ' · 保存框没弹出来，已自动存到桌面' : ''));
   } catch (e){
     toast('导出失败：' + ((e && e.message) || e));
   } finally { if (b) b.disabled = false; }

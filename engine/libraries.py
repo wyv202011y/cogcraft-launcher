@@ -83,59 +83,6 @@ def _host(url: str) -> str:
         return url[:40]
 
 
-_NO_VERIFY = None
-
-
-def _no_verify_ctx():
-    """免验证上下文 —— **只在 sha1+size 都在手里时**才允许用。
-
-    道理和 net._tls_ctx(insecure=True) 一样：TLS 被本地软件拆开时，链验证必然失败，
-    但内容对不对仍能靠清单里的 sha1 离线断定。牺牲的是「传输机密性」，
-    保住的是「拿到的东西是对的」。
-    """
-    global _NO_VERIFY
-    if _NO_VERIFY is None:
-        c = ssl.create_default_context()
-        c.check_hostname = False
-        c.verify_mode = ssl.CERT_NONE
-        _NO_VERIFY = c
-    return _NO_VERIFY
-
-
-def _fetch(url, timeout=60, retries=3, insecure=False):
-    """单源下载。返回 bytes；该源没救时抛 _Permanent。
-
-    为什么要区分：以前一律重试 3 次，遇到 404 也重试，白白多花 2.4 秒/个；
-    而 429/503（限流、节点过载）恰恰最该多试几次 —— 现在按状态码分流。
-    """
-    last = None
-    for i in range(retries + 1):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            ctx = _no_verify_ctx() if insecure else CTX
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-                return r.read()
-        except urllib.error.HTTPError as e:
-            last = e
-            if e.code in (404, 410, 401):
-                raise _Permanent(f"HTTP {e.code}") from e
-            if e.code in (403, 429, 503, 502, 500):
-                # 限流/过载：按对方给的窗口等，别硬撞
-                wait = 0
-                for h in ("Retry-After", "x-ratelimit-reset-short", "x-ratelimit-reset-long"):
-                    v = e.headers.get(h)
-                    if v and str(v).strip().isdigit():
-                        wait = max(wait, min(int(str(v).strip()), 20))
-                time.sleep(wait or (1.5 * (i + 1)))
-                continue
-            time.sleep(0.8 * (i + 1))
-        except Exception as e:
-            last = e
-            time.sleep(0.8 * (i + 1))
-    raise last if last else IOError("未知错误")
-
-
-
 def probe_sources(sample_url: str, timeout=8) -> list:
     """逐个源试探「这条线路到底通不通」，只取一点头部就断开。
 
@@ -164,15 +111,20 @@ def probe_sources(sample_url: str, timeout=8) -> list:
 
 
 def ensure_libraries(merged: dict, game_dir: str, os_name: str,
-                     rule_allows, library_path, workers=32, stats=None):
+                     rule_allows, library_path, workers=32, stats=None,
+                     log=None):
     """把 merged['libraries'] 里所有缺失的构件下载到 game_dir/libraries/。
 
-    stats（可选）: 传一个 dict 进来，实时写 {done, total, bytes, total_bytes, failed}
-    —— pipeline 用 1 秒 ticker 读它推进度（和 assets 同一套）。
-    失败的构件在整轮结束后**自动再补一轮**，不用玩家手点重试。
+    走统一下载引擎 downloader.run_tasks：连接闸门 + 大文件 Range 分片 + 候选源
+    轮换 + sha1/size 校验 + 证书被拆兜底（有 sha1 才降级）+ 失败自动补一轮。
+    stats（可选）: 传一个 dict 进来，实时写 {done, total, bytes, total_bytes, failed, rounds, insecure}
+    —— pipeline 用 1 秒 ticker 读它推进度。
     """
+    import downloader
+
     lib_root = os.path.join(game_dir, "libraries")
     tasks = []
+    probe_sample = ""
     for lib in merged["libraries"]:
         if not rule_allows(lib.get("rules"), os_name, {}):
             continue
@@ -184,100 +136,38 @@ def ensure_libraries(merged: dict, game_dir: str, os_name: str,
         url = art.get("url")
         if not url:
             continue
-        tasks.append((rel, dst, url, art.get("size"), art.get("sha1")))
+        if not probe_sample:
+            probe_sample = url
+        tasks.append({
+            "key": rel, "url": url, "dest": dst,
+            "size": int(art.get("size") or 0),
+            "sha1": (art.get("sha1") or "").lower() or None,
+            # 镜像 → 另一镜像 → 原始地址（→ 阿里云）；按这个顺序试
+            "urls": rewrite_url(url),
+            "timeout": 60.0,
+        })
 
+    st = stats if stats is not None else {}
     if not tasks:
-        if stats is not None:
-            stats.update({"done": 0, "total": 0, "bytes": 0, "total_bytes": 0,
-                          "failed": 0, "rounds": 0})
+        st.update({"done": 0, "total": 0, "bytes": 0, "total_bytes": 0,
+                   "failed": 0, "rounds": 0, "insecure": 0})
         return {"needed": 0, "downloaded": 0, "errors": 0, "missing_after": 0}
 
     TLS_HINT[0] = False
-    sources = probe_sources(tasks[0][2]) if tasks else []
+    sources = probe_sources(probe_sample)
     if CTX_FALLBACK:
         sources.append({"host": "(根证书)", "ok": False,
                         "err": "已回落到系统根证书：" + CTX_FALLBACK})
-    done = {"n": 0, "bytes": 0}
-    st = stats if stats is not None else {}
-    st.update({"done": 0, "total": len(tasks),
-               "bytes": 0, "total_bytes": sum(int(t[3] or 0) for t in tasks),
-               "failed": 0, "rounds": 0})
 
-    def work(t):
-        rel, dst, url, size, sha1 = t
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        tried = []
-        cert_blocked = False
-        for u in rewrite_url(url):
-            try:
-                data = _fetch(u)
-                if size and len(data) != size:
-                    raise IOError(f"大小不符 期望{size} 实得{len(data)}")
-                if sha1:
-                    got = hashlib.sha1(data).hexdigest()
-                    if got != sha1:
-                        raise IOError(f"sha1 不符 {got[:8]} != {sha1[:8]}")
-                tmp = dst + ".part"
-                with open(tmp, "wb") as f:
-                    f.write(data)
-                wincompat.replace_retry(tmp, dst)
-                done["n"] += 1
-                done["bytes"] += len(data)
-                st["done"] = done["n"]
-                st["bytes"] = done["bytes"]
-                return None
-            except _Permanent as e:
-                tried.append(f"{_host(u)}: {e}")
-            except ssl.SSLCertVerificationError as e:
-                tried.append(f"{_host(u)}: 证书校验失败（{str(e)[:40]}）")
-                TLS_HINT[0] = True
-                cert_blocked = True
-            except Exception as e:
-                if "CERTIFICATE_VERIFY_FAILED" in str(e) or "证书" in str(e):
-                    TLS_HINT[0] = True
-                    cert_blocked = True
-                tried.append(f"{_host(u)}: {type(e).__name__}: {str(e)[:80]}")
-        # 全源都被证书卡住，且清单给了 sha1+size → 免验证再来一轮，靠哈希断定内容
-        if cert_blocked and sha1 and size:
-            for u in rewrite_url(url):
-                try:
-                    data = _fetch(u, insecure=True)
-                    if len(data) != size:
-                        raise IOError(f"大小不符 期望{size} 实得{len(data)}")
-                    got = hashlib.sha1(data).hexdigest()
-                    if got != sha1:
-                        raise IOError(f"sha1 不符 {got[:8]} != {sha1[:8]}")
-                    tmp = dst + ".part"
-                    with open(tmp, "wb") as f:
-                        f.write(data)
-                    wincompat.replace_retry(tmp, dst)
-                    done["n"] += 1
-                    done["bytes"] += len(data)
-                    done["insecure"] = done.get("insecure", 0) + 1
-                    st["done"] = done["n"]
-                    st["bytes"] = done["bytes"]
-                    return None
-                except Exception as e:
-                    tried.append(f"{_host(u)}(免验证): {type(e).__name__}: {str(e)[:60]}")
-        # 排障友好：写清「哪个文件、试过哪几个源、各自为什么失败」
-        return {"path": rel, "url": url, "tried": tried}
+    res = downloader.run_tasks(tasks, workers=workers, stats=st,
+                               extra_rounds=1, round_pause=0.8, log=log)
+    if res.get("insecure"):
+        TLS_HINT[0] = True
+    for fl in res.get("failures") or []:
+        if any("证书" in x for x in (fl.get("tries") or [])):
+            TLS_HINT[0] = True
 
-    def run_round(items):
-        st["rounds"] = int(st.get("rounds") or 0) + 1
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            return list(ex.map(work, items))
-
-    res1 = run_round(tasks)
-    retry = [t for t, r in zip(tasks, res1) if r]
-    errors = []
-    if retry:
-        # 一轮下完还剩失败的，隔 0.8 秒整批再补一轮（类似 HMCL 的「失败任务重排队列」）
-        time.sleep(0.8)
-        res2 = run_round(retry)
-        errors = [r for r in res2 if r]
-    st["failed"] = len(errors)
-
-    # 复核
+    # 复核：库里还有没有缺的
     missing_after = 0
     for lib in merged["libraries"]:
         if not rule_allows(lib.get("rules"), os_name, {}):
@@ -287,28 +177,30 @@ def ensure_libraries(merged: dict, game_dir: str, os_name: str,
         if not os.path.exists(dst):
             missing_after += 1
 
+    fails = res.get("failures") or []
     failed = []
-    if errors:
+    if fails:
         list_path = os.path.join(lib_root, "libraries_failed.txt")
         try:
             os.makedirs(lib_root, exist_ok=True)
             with open(list_path, "w", encoding="utf-8") as f:
                 f.write(time.strftime("生成时间 %Y-%m-%d %H:%M:%S\n"))
-                for e in errors:
-                    f.write(f"{e['path']}\n    原始地址 {e['url']}\n")
-                    for line in e["tried"]:
+                for e in fails:
+                    f.write(f"{e['key']}\n    原始地址 {e.get('url') or ''}\n")
+                    for line in e.get("tries") or []:
                         f.write(f"    试过 {line}\n")
         except OSError:
             pass
-        failed = [{"path": e["path"], "tried": e["tried"]} for e in errors]
+        failed = [{"path": e["key"], "tried": e.get("tries") or []} for e in fails]
 
-    return {"needed": len(tasks), "downloaded": done["n"],
-            "bytes": done["bytes"], "errors": len(errors),
-            "insecure": done.get("insecure", 0),
-            "sources": sources,
-            "tls_intercepted": TLS_HINT[0],
-            "error_samples": errors[:5], "failed": failed[:20],
-            "failed_file": os.path.join(lib_root, "libraries_failed.txt") if errors else None,
+    return {"needed": len(tasks), "downloaded": res.get("downloaded", 0),
+            "bytes": res.get("bytes", 0), "errors": res.get("error_count", 0),
+            "insecure": res.get("insecure", 0),
+            "sources": sources, "tls_intercepted": TLS_HINT[0],
+            "error_samples": [{"path": e["key"], "tried": e.get("tries") or []}
+                              for e in fails[:5]],
+            "failed": failed[:20],
+            "failed_file": os.path.join(lib_root, "libraries_failed.txt") if fails else None,
             "missing_after": missing_after}
 
 

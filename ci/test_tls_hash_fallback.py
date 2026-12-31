@@ -105,15 +105,29 @@ try:
     except IOError as e:
         check("大小不符拦下", "大小" in str(e), str(e))
 
-    print("== 2) download_objects 走哈希兜底")
-    fake, calls = make_fake_get(payload)
-    assets_mod._get = fake
-    with tempfile.TemporaryDirectory() as gd:
-        r = assets_mod.download_objects({"a.json": {"hash": sha, "size": len(payload)}},
-                                        gd, workers=2)
-        p = os.path.join(gd, "assets", "objects", sha[:2], sha)
-        check("对象落盘且内容对", os.path.isfile(p) and open(p, "rb").read() == payload, r)
-        check("统计里记了 insecure=1", r.get("insecure") == 1 and r.get("error_count") == 0, r)
+    print("== 2) download_objects 走哈希兜底（统一下载引擎）")
+    import net as net_mod
+    orig_dl, orig_sr = net_mod.download_to, net_mod.supports_ranges
+
+    def fake_dl(url, dest, **kw):
+        if kw.get("insecure"):
+            with open(dest, "wb") as f:
+                f.write(payload)
+            return
+        raise _CertErr("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+
+    try:
+        net_mod.download_to = fake_dl
+        net_mod.supports_ranges = lambda u: False
+        with tempfile.TemporaryDirectory() as gd:
+            r = assets_mod.download_objects({"a.json": {"hash": sha, "size": len(payload)}},
+                                            gd, workers=2)
+            p = os.path.join(gd, "assets", "objects", sha[:2], sha)
+            check("对象落盘且内容对", os.path.isfile(p) and open(p, "rb").read() == payload, r)
+            check("统计里记了 insecure=1", r.get("insecure") == 1 and r.get("error_count") == 0, r)
+    finally:
+        net_mod.download_to = orig_dl
+        net_mod.supports_ranges = orig_sr
 finally:
     assets_mod._get = orig_get
 
@@ -125,9 +139,11 @@ check("认 net 包装过的文案",
 check("认 SSLCertVerificationError", pipeline_mod._is_cert_err(_CertErr("x")) is True)
 check("超时不算证书错", pipeline_mod._is_cert_err(OSError("timed out")) is False)
 
-print("== 4) step_files 里有 insecure 兜底")
+print("== 4) 统一下载引擎里有 insecure 兜底（证书被拆 + 有 sha1 才降级）")
+dsrc = open(os.path.join(ROOT, "engine", "downloader.py"), encoding="utf-8").read()
 psrc = open(os.path.join(ROOT, "engine", "pipeline.py"), encoding="utf-8").read()
-check("step_files 里按 sha1 免验证重下", "insecure=True)" in psrc and "net_mod.sha1_of_file(dest)" in psrc)
+check("引擎里按 sha1 免验证重下", "if cert_blocked and sha1:" in dsrc and "insecure=True)" in dsrc
+      and "sha1_of_file(dest)" in dsrc)
 check("有 [assets]/[files] 的提示日志", "[assets] 有 %d 个资源" in psrc and "[files] 有 %d 个文件" in psrc)
 asrc = open(os.path.join(ROOT, "engine", "assets.py"), encoding="utf-8").read()
 check("version json 钉了 sha1", "VERSION_JSON_SHA1" in asrc and "46a0d7e24a0c94496e0390bbe6e6c416d1ee16be" in asrc)

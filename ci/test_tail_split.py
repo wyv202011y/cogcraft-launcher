@@ -65,9 +65,14 @@ for rem, want in ((64, 1), (33, 1), (32, 1), (16, 2), (8, 4), (4, 8), (2, 16), (
     check(f"剩 {rem} 个文件 → 拆 {want} 块", got == want, got)
 check("拆块阈值降到 1MB", pipeline._SPLIT_MIN == 1 << 20, pipeline._SPLIT_MIN)
 psrc = open(os.path.join(HERE, "engine", "pipeline.py"), encoding="utf-8").read()
-check("下载时现算块数（_parts_for 调 split_parts_for）",
-      "def _parts_for" in psrc and "split_parts_for(rem)" in psrc)
+dsrc = open(os.path.join(HERE, "engine", "downloader.py"), encoding="utf-8").read()
+check("下载时现算块数（引擎 _parts_now 调 split_parts_for）",
+      "def _parts_now" in dsrc and "split_parts_for(rem)" in dsrc)
 check("不再有开工时一次性摊死的 split_parts", "split_parts = max(1, min(16" not in psrc)
+check("三个步骤都走统一下载引擎 downloader.run_tasks",
+      "downloader.run_tasks" in open(os.path.join(HERE, "engine", "assets.py"), encoding="utf-8").read()
+      and "downloader.run_tasks" in open(os.path.join(HERE, "engine", "libraries.py"), encoding="utf-8").read()
+      and "res = downloader.run_tasks" in psrc)
 
 print("4) 速度按近 3 秒瞬时窗口，不再是全步平均")
 

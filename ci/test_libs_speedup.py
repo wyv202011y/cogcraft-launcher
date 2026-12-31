@@ -31,22 +31,26 @@ def check(name, cond, extra=""):
 payload = b"library-jar-bytes"
 sha = hashlib.sha1(payload).hexdigest()
 
-orig_fetch = lib_mod._fetch
+import net as net_mod  # noqa: E402
+
+orig_dl, orig_sr = net_mod.download_to, net_mod.supports_ranges
 orig_probe = lib_mod.probe_sources
 
-print("== 1) 失败整批补一轮 + stats 实时计数")
+print("== 1) 失败整批补一轮 + stats 实时计数（走统一下载引擎）")
 calls = {"n": 0}
 
 
-def flaky_fetch(url, timeout=60, retries=3, insecure=False):
+def flaky_download(url, dest, **kw):
     calls["n"] += 1
-    if calls["n"] <= 4:          # 首轮 4 个候选源全挂掉，逼出第二轮
+    if calls["n"] <= 4:          # 候选源在第一轮全挂掉，逼出第二轮
         raise OSError("timed out")
-    return payload
+    with open(dest, "wb") as f:
+        f.write(payload)
 
 
 try:
-    lib_mod._fetch = flaky_fetch
+    net_mod.download_to = flaky_download
+    net_mod.supports_ranges = lambda u: False
     lib_mod.probe_sources = lambda url, timeout=8: []      # 别真去探测网络
     merged = {"libraries": [{
         "downloads": {"artifact": {
@@ -66,7 +70,8 @@ try:
         check("返回值 downloaded=1 / errors=0",
               r.get("downloaded") == 1 and r.get("errors") == 0, r)
 finally:
-    lib_mod._fetch = orig_fetch
+    net_mod.download_to = orig_dl
+    net_mod.supports_ranges = orig_sr
     lib_mod.probe_sources = orig_probe
 
 print("== 2) 默认并发 32（真正在飞的数量由闸门控制）")
@@ -77,11 +82,16 @@ check("ensure_libraries(workers=32)", sig.parameters["workers"].default == 32,
 
 print("== 3) pipeline 接线")
 psrc = open(os.path.join(ROOT, "engine", "pipeline.py"), encoding="utf-8").read()
-check("step_libraries 装了闸门", "[libs] 并发 →" in psrc and "set_limiter(lim)" in psrc)
+dsrc = open(os.path.join(ROOT, "engine", "downloader.py"), encoding="utf-8").read()
+lsrc = open(os.path.join(ROOT, "engine", "libraries.py"), encoding="utf-8").read()
+check("运行库也走统一下载引擎（有 Range 分片 + 闸门）",
+      "downloader.run_tasks" in lsrc and "download_ranges" in dsrc
+      and "AdaptiveLimiter" in dsrc and "AdaptiveLimiter" not in psrc)
+check("step_libraries 把 log 交给引擎（[speed] 留痕）", "log=self.log" in psrc)
 check("step_libraries 有 1 秒 ticker", 'name="libs-progress"' in psrc and "stats=lib_stats" in psrc)
 check("step_libraries 不再整体重跑一遍（去重）", "首轮仍有 %d 个缺失，重试一次" not in psrc)
-check("loader 预取提到 32 线程 + 补轮",
-      "max_workers=32" in psrc and "[loader] 首轮还缺" in psrc)
+check("loader 预取提到 32 线程 + 补轮（走统一下载引擎）",
+      "workers=32" in psrc and "[loader] 首轮还缺" in psrc)
 
 print()
 if fails:

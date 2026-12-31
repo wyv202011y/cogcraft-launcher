@@ -153,84 +153,51 @@ def ensure_asset_index(mc_version, game_dir, version_json=None, stat=None):
 
 
 def download_objects(objects, game_dir, workers=32, progress=None, stats=None,
-                     should_stop=None):
-    """并发下载所有 asset 对象。
+                     should_stop=None, log=None):
+    """并发下载所有 asset 对象（走统一下载引擎 downloader.run_tasks）。
+
+    引擎统一管：连接闸门 + 候选源轮换（BMCLAPI×2 → 官方 CDN）+ 断点续传 +
+    大小/sha1 校验 + 证书被拆兜底 + 失败补轮 + 大对象按剩余任务动态分片。
 
     stats: 可选 dict，实时写进去给外面的 ticker 推进度：
            done / total / bytes / total_bytes / failed / insecure / rounds
     progress: 兼容旧调用（每完成一个文件回调一次）；新代码请用 stats + ticker。
     should_stop: 可选 callable，返回 True 说明用户点了取消 —— 立刻收手。
     """
+    import downloader
+
     obj_root = os.path.join(game_dir, "assets", "objects")
     os.makedirs(obj_root, exist_ok=True)
 
     tasks = []
     for name, o in objects.items():
         h = o["hash"].lower()
-        sub = os.path.join(obj_root, h[:2])
-        dst = os.path.join(sub, h)
-        if os.path.exists(dst) and os.path.getsize(dst) == o["size"]:
+        size = int(o["size"])
+        dst = os.path.join(obj_root, h[:2], h)
+        if os.path.exists(dst) and os.path.getsize(dst) == size:
             continue
-        tasks.append((h, o["size"], dst))
+        # 对象文件名就是内容 sha1 → 候选源 = 两镜像 + 官方，下完用 sha1 + 大小核对
+        tasks.append({"key": h, "dest": dst, "size": size, "sha1": h,
+                      "urls": object_urls(h),
+                      "timeout": ATTEMPT_TIMEOUT,
+                      "retries": ATTEMPTS_PER_SOURCE})
 
     st = stats if stats is not None else {}
-    total_bytes = sum(t[1] for t in tasks)
-    st.update({"done": 0, "total": len(tasks), "bytes": 0,
-               "total_bytes": total_bytes, "failed": 0, "insecure": 0,
-               "rounds": 0})
     if not tasks:
+        st.update({"done": 0, "total": 0, "bytes": 0, "total_bytes": 0,
+                   "failed": 0, "insecure": 0, "rounds": 0})
         return {"skipped_all": True, "files": len(objects), "downloaded": 0,
                 "total": 0, "bytes": 0, "errors": [], "error_count": 0,
-                "insecure": st.get("insecure", 0), "rounds": 0}
+                "insecure": 0, "rounds": 0}
 
-    lock = threading.Lock()
-    errors = []
-
-    def work(item):
-        h, size, dst = item
-        if should_stop is not None and should_stop():
-            return None                  # 取消：不算失败、不再补轮
-        try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            # 对象文件名就是内容 sha1 → 三源候选，下完用 sha1 + 大小核对
-            data = _get_verified(object_urls(h), sha1=h, size=size, stat=st)
-            tmp = dst + ".part"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            wincompat.replace_retry(tmp, dst)
-            with lock:
-                st["done"] += 1
-                st["bytes"] += size
-                if progress:
-                    progress(st["done"], st["total"], st["bytes"], total_bytes)
-            return True
-        except Exception as e:
-            with lock:
-                errors.append(f"{h}: {e}")
-            return False
-
-    def run_round(todo):
-        st["rounds"] += 1
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            return list(ex.map(work, todo))
-
-    todo = list(tasks)
-    ok = run_round(todo)
-    stopped = any(k is None for k in ok)
-    failed = [t for t, k in zip(todo, ok) if k is False]
-    for _ in range(max(0, int(EXTRA_ROUNDS))):
-        if stopped or not failed:
-            break
-        st["failed"] = len(failed)
-        time.sleep(1.0)
-        ok = run_round(failed)
-        stopped = any(k is None for k in ok)
-        failed = [t for t, k in zip(failed, ok) if k is False]
-    st["failed"] = len(failed)
-    return {"downloaded": st["done"], "total": len(tasks),
-            "bytes": st["bytes"], "errors": errors[:5],
-            "error_count": len(failed), "insecure": st.get("insecure", 0),
-            "rounds": st["rounds"]}
+    res = downloader.run_tasks(tasks, workers=workers, stats=st,
+                               should_stop=should_stop, on_done=progress,
+                               extra_rounds=EXTRA_ROUNDS, round_pause=1.0,
+                               log=log)
+    return {"downloaded": res["downloaded"], "total": len(tasks),
+            "bytes": res["bytes"], "errors": res["errors"][:5],
+            "error_count": res["error_count"], "insecure": res["insecure"],
+            "rounds": res["rounds"]}
 
 
 if __name__ == "__main__":

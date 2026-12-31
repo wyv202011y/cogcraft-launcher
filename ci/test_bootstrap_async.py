@@ -107,8 +107,10 @@ api2.state()
 check("booting 期间 state() 没调 plan_sync", len(calls) == 0, calls)
 
 print("== 3) 后台线程做完：数据落地 + 推 state 事件 + boot_status 翻转")
-for _ in range(120):
-    if api._booted:
+for _ in range(240):
+    # _booted 置真和 push state 事件不是同一个原子动作 —— 机器忙时这段空档能到
+    # 几百毫秒，所以两个条件都满足才停，不然这个用例在负载高时随机红。
+    if api._booted and any(k == "state" for k, _ in emitted):
         break
     time.sleep(0.05)
 check("_booted 变 True", api._booted is True)

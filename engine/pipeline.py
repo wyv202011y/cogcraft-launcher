@@ -81,14 +81,15 @@ class PipelineError(Exception):
 # 哪个快完全取决于玩家所在网络，写死顺序必然有人吃慢的那一头。
 _PROBE_BYTES = 256 * 1024     # 每个源采 256 KB 就够判断量级
 _PROBE_MAX_SEC = 5.0          # 单个源最多等 5 秒，避免测速本身变成等待
-_SPLIT_MIN = 1 << 20          # 小于 1MB 不拆块：握手开销大于收益
-_SPLIT_MAX_PARTS = 16         # 单个文件最多拆几块
-_SPLIT_CONN_BUDGET = 32       # 分块总连接预算：按「还剩几个文件」摊（见 split_parts_for）
-# 自适应并发：起点给窄一点的 16（链路差的玩家不至于一上来就被自己打死），
-# 然后按实测吞吐自己往上爬，最多 72 条同时在飞（家用 NAT 还能接受）。
-# 见 net.AdaptiveLimiter —— 单连接被限速的 CDN（modrinth 等）会一路爬到 cap，
-# 总带宽封顶的源会停在某个中间值，都不用我们猜。
-_CONN_START, _CONN_CAP, _CONN_FLOOR = 16, 48, 6
+# 分片/并发参数与逻辑都在统一下载引擎 downloader.py 里（三处下载共用一套）。
+# 这里留旧名别名：老单测和旧引用还在读 pipeline._SPLIT_MIN / split_parts_for。
+import downloader  # noqa: E402
+from downloader import (SPLIT_CONN_BUDGET as _SPLIT_CONN_BUDGET,  # noqa: E402
+                        SPLIT_MAX_PARTS as _SPLIT_MAX_PARTS,
+                        SPLIT_MIN as _SPLIT_MIN,
+                        CONN_START as _CONN_START, CONN_CAP as _CONN_CAP,
+                        CONN_FLOOR as _CONN_FLOOR,
+                        split_parts_for)
 
 
 class _ProbeDone(Exception):
@@ -141,20 +142,6 @@ class _RateWindow:
             if dt < 0.25:
                 return 0.0
             return max(0.0, (total - v0) / dt)
-
-
-def split_parts_for(remaining: int, budget: int = _SPLIT_CONN_BUDGET,
-                    max_parts: int = _SPLIT_MAX_PARTS) -> int:
-    """这个文件拆几块：按「此刻还剩几个文件没下完」摊连接预算 —— 越到尾巴拆得越狠。
-
-    文件多的时候文件级并发本身就吃满（几十上百个文件同时在飞），再拆只会把
-    连接数推到几百条；剩得越少越要拆，否则最后 1~2 个 60MB 的包只能各占一条
-    连接，速度跌回单连接那点（cdn.modrinth 实测 36~60 KB/s）。拆出来的连接
-    同样要过 AdaptiveLimiter 闸门，不会真的越过 cap —— 所以这里可以大方地拆。
-    典型：剩 ≥32 个 → 1 块；剩 8 个 → 4 块；剩 2 个 → 16 块。
-    """
-    rem = max(1, int(remaining))
-    return max(1, min(int(max_parts), int(budget) // rem))
 
 
 def _host_of(url: str) -> str:
@@ -240,13 +227,7 @@ def _download(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
                            expect_size=expect_size)
 
 
-def _is_cert_err(e: BaseException) -> bool:
-    """本机 HTTPS 被拆包（证书校验失败）的异常。net 会把 SSL 错误包成
-    OSError("下载失败 ... [SSL: CERTIFICATE_VERIFY_FAILED] ...")，所以还得看文本。"""
-    if isinstance(e, ssl.SSLCertVerificationError):
-        return True
-    s = str(e)
-    return "CERTIFICATE_VERIFY_FAILED" in s or "certificate verify failed" in s
+_is_cert_err = downloader.is_cert_err   # 旧名别名（引擎里那份是正的）
 
 
 class Pipeline:
@@ -543,7 +524,12 @@ class Pipeline:
                           f"download/{MIRROR_TAG}/{bundle_name}")
             bpath = os.path.join(lib_root, ".bundle.part")
             self._emit(Step.LOADER, 0.16, "下载运行库整包…")
-            _download(bundle_url, bpath, timeout=180, retries=2)
+            br = downloader.run_tasks(
+                [{"key": bundle_name, "dest": bpath, "urls": [bundle_url],
+                  "timeout": 180.0, "retries": 2}],
+                workers=1, extra_rounds=0, log=self.log)
+            if br.get("error_count"):
+                raise IOError(br["errors"][0])
             n = 0
             with zipfile.ZipFile(bpath) as z:
                 for name in z.namelist():
@@ -578,49 +564,35 @@ class Pipeline:
         self._emit(Step.LOADER, 0.15 + 0.45 * done[0] / total,
                    f"准备运行库 {done[0]}/{total}")
 
-        phase = {"first": True}
+        # ③ 逐个补 —— 也走统一下载引擎：候选源（镜像单文件 → 阿里云 → bmclapi）、
+        #    sha1 校验、失败自动补一轮、大构件按剩余任务分片全在 downloader 里。
+        base_done = done[0]          # 整包解出 / 原本就校验通过的已算过
 
-        def one(item):
-            path, sha, size, fp = item
-            os.makedirs(os.path.dirname(fp), exist_ok=True)
+        def _ld_done(_dn, _t, _b, _tb):
+            n = base_done + int(_dn)
+            self._emit(Step.LOADER, 0.15 + 0.45 * n / max(1, total),
+                       f"准备运行库 {n}/{total}")
+
+        tasks = []
+        for path, sha, size, fp in left:
             cands = [mirror_url(sha, path)]
             if not path.startswith(BMCLAPI_ONLY):
                 cands.append(ALIYUN + path)      # 阿里云对第三方库更快，兜底用它
             cands.append(BMCLAPI + path)
-            ok = False
-            for u in cands:
-                try:
-                    _download(u, fp, timeout=90, retries=2, expect_size=size or None)
-                    if net.sha1_of_file(fp) == sha:
-                        ok = True
-                        break
-                    self.log(f"[loader] sha1 不符，换源: {u}")
-                except Exception as e:
-                    self.log(f"[loader] 构件失败 {path} @ {u.split('/')[2]}: {type(e).__name__}")
-            if phase["first"]:
-                tick()
-            return ok
+            tasks.append({"key": path, "dest": fp, "size": int(size or 0),
+                          "sha1": sha, "urls": cands, "timeout": 90.0})
 
-        def run(items):
-            # 线程数只决定「有多少活能同时排队」，真正在飞的连接数由闸门控制；
-            # 以前是 16 且没有闸门 —— 70 个小文件在小带宽上要磨 1 分钟。
-            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
-                res = list(ex.map(one, items))
-            self._check_cancel()
-            return res
-
-        if not left:
-            return
-        oks = run(left)
-        bad = [t for t, k in zip(left, oks) if not k]
-        if bad:
-            phase["first"] = False
-            self.log(f"[loader] 首轮还缺 {len(bad)} 个，隔 1 秒再补一轮")
-            self._emit(Step.LOADER, 0.58, f"补齐运行库 {len(bad)} 个…")
-            time.sleep(1.0)
-            bad = [t for t, k in zip(bad, run(bad)) if not k]
-            if bad:
-                self.log(f"[loader] 补轮后仍缺 {len(bad)} 个（安装器会用改写后的地址自己补）")
+        self._emit(Step.LOADER, 0.15 + 0.45 * done[0] / max(1, total),
+                   f"准备运行库 {done[0]}/{total}")
+        res = downloader.run_tasks(tasks, workers=32, should_stop=self._cancel.is_set,
+                                   on_done=_ld_done, extra_rounds=1, round_pause=1.0,
+                                   log=self.log)
+        self._check_cancel()
+        if res.get("rounds", 1) > 1:
+            self.log(f"[loader] 首轮还缺 {res.get('first_failed', 0)} 个，隔 1 秒再补一轮")
+            self._emit(Step.LOADER, 0.58, f"补齐运行库 {res.get('error_count', 0)} 个…")
+        if res.get("error_count"):
+            self.log(f"[loader] 补轮后仍缺 {res['error_count']} 个（安装器会用改写后的地址自己补）")
         self._emit(Step.LOADER, 0.6, "运行库准备完毕")
 
     def _run_installer(self, jar: str) -> tuple[int, list[str]]:
@@ -663,16 +635,10 @@ class Pipeline:
         merged = merge_versions(self.game_dir, self.loader_id)
         self._emit(Step.LIBRARIES, 0.3, "下载缺失的运行库…")
 
-        # 和资源(assets)/同步文件同一套：自适应并发闸门 + 1 秒 ticker。
-        # 以前这里 workers=8 且没有任何闸门 —— 慢链路上 8 条连接就是天花板，
-        # 进度也只有「下载缺失的运行库…」一句，看起来像卡住。
-        import net as _net
-        lim = _net.AdaptiveLimiter(
-            start=_CONN_START, cap=_CONN_CAP, floor=_CONN_FLOOR,
-            on_tune=lambda n, bps, why: self.log(
-                f"[libs] 并发 → {n}（{bps / 1048576:.2f} MB/s，{why}）"))
-        _net.set_limiter(lim)
-        lim.start()
+        # 下载本身交给统一下载引擎（downloader.run_tasks）：连接闸门、大文件
+        # Range 分片、候选源轮换、sha1 校验、证书被拆兜底、失败补轮都在那。
+        # 这里只管 1 秒 ticker 推进度 —— 以前运行库那条是 urllib 直连，
+        # 既不经过闸门也不分片，8 线程就是天花板。
         lib_stats: dict = {}
         lib_stop = threading.Event()
 
@@ -691,14 +657,10 @@ class Pipeline:
         threading.Thread(target=_lib_ticker, name="libs-progress", daemon=True).start()
         try:
             st = ensure_libraries(merged, self.game_dir, os_name(),
-                                  rule_allows, library_path, stats=lib_stats)
+                                  rule_allows, library_path, stats=lib_stats,
+                                  log=self.log)
         finally:
             lib_stop.set()
-            _net.set_limiter(None)
-            lim.stop()
-            ls = lim.stats()
-            self.log(f"[speed] 运行库下载结束：并发峰值 {ls['peak']}，"
-                     f"当前 {ls['limit']}，调档 {ls['tunes']} 次")
         if int(st.get("rounds") or 1) > 1:
             self.log(f"[libs] 首轮有失败，自动补轮到第 {st['rounds']} 轮，"
                      f"最后还差 {st.get('failed') or 0} 个")
@@ -796,7 +758,6 @@ class Pipeline:
             self._emit(Step.ASSETS, 1.0, "已就绪，跳过")
             return
         from assets import ensure_asset_index, download_objects
-        import net as _net
 
         self._emit(Step.ASSETS, 0.02, "获取资源索引…")
         stat: dict = {}
@@ -807,15 +768,9 @@ class Pipeline:
             raise PipelineError("资源索引为空，服务器可能返回了错误内容")
         self._emit(Step.ASSETS, 0.05, f"共 {len(objects)} 个资源文件")
 
-        # 并发闸门：和「同步模组文件」同一套（起点 16，按实测吞吐自己爬，最多 48）。
-        # 以前这里写死 16 并发且没有闸门 —— 被限速/被拖着时就在 16 条死连接上干等。
-        lim = _net.AdaptiveLimiter(
-            start=_CONN_START, cap=_CONN_CAP, floor=_CONN_FLOOR,
-            on_tune=lambda n, bps, why: self.log(
-                f"[assets] 并发 → {n}（{bps / 1048576:.2f} MB/s，{why}）"))
-        _net.set_limiter(lim)
-        lim.start()
-
+        # 下载走统一下载引擎（downloader.run_tasks）：连接闸门 + 候选源轮换
+        # （BMCLAPI×2 → 官方 CDN）+ sha1 校验 + 证书被拆兜底 + 失败补轮 + 大对象
+        # 按剩余任务动态分片；这里只管 1 秒 ticker 推进度。
         stats: dict = {}
         stop_tick = threading.Event()
 
@@ -836,14 +791,9 @@ class Pipeline:
         threading.Thread(target=_ticker, name="assets-progress", daemon=True).start()
         try:
             r = download_objects(objects, self.game_dir, workers=64, stats=stats,
-                                 should_stop=self._cancel.is_set)
+                                 should_stop=self._cancel.is_set, log=self.log)
         finally:
             stop_tick.set()
-            _net.set_limiter(None)
-            lim.stop()
-            ls = lim.stats()
-            self.log(f"[speed] 资源下载结束：并发峰值 {ls['peak']}，"
-                     f"当前 {ls['limit']}，调档 {ls['tunes']} 次")
         self._check_cancel()
         if r.get("rounds", 1) > 1:
             self.log(f"[assets] 第一轮后有失败，自动重试共 {r['rounds']} 轮，"
@@ -899,29 +849,14 @@ class Pipeline:
                        f"全部就绪（{len(plan['ready'])} 个文件已校验）")
             return
 
-        done_n = [0]
-        got_b = [0]
-        rx_b = [0]                  # 实时收到的字节（含未完成文件）—— 速度/ETA 按它算
-        t_start = [time.time()]     # 算平均速率/剩余时间用（进度的「还有多久」）
-        lock = threading.Lock()
-        errors: list[str] = []
-        tls_insecure = [0]      # 靠「跳过证书校验 + sha1 核对」才下成功的文件数
-
-        # 进度原来只在「文件完成」时刷一次。碰上 65MB 的大文件屏幕几分钟不动；
-        # ETA 又是拿「已完成字节 ÷ 总耗时」算，刚起步只完成一个小文件时会算出
-        # 「14 KB/s · 剩 3.7 小时」这种鬼数字（2026-12-29 实测）。
-        # 所以另起一个挂钟线程每秒刷一次，速度按实测收到的字节（rx_b）算。
-        def _rx(n: int) -> None:
-            with lock:
-                rx_b[0] += n
-
+        t_start = [time.time()]
+        fst: dict = {}               # 统一下载引擎的实时统计：done/total/bytes/rx...
         meter = _RateWindow(3.0)
 
         def _prog_msg() -> tuple:
-            with lock:
-                dn, gb, rb = done_n[0], got_b[0], rx_b[0]
+            dn = int(fst.get("done") or 0)
+            seen = max(int(fst.get("bytes") or 0), int(fst.get("rx") or 0))
             el = max(0.5, time.time() - t_start[0])
-            seen = max(gb, rb)
             avg = seen / el
             inst = meter.rate(seen)
             rate = inst if inst > 0 else avg     # 刚起步窗口还没建起来才用平均
@@ -930,6 +865,7 @@ class Pipeline:
             return (0.03 + dn / total * 0.97,
                     f"{dn}/{total} · {seen / 1048576:.0f} MB · "
                     f"{_fmt_rate(rate)} · 剩 {_fmt_eta(eta)}")
+
 
         # ── 先测速，再下 ──
         # 按 host 取样，不按文件：354 个文件其实只有 5 个 host，
@@ -980,40 +916,12 @@ class Pipeline:
             head_msg += (f" · 最快源 {best_h} {best_v / 1024:.0f}KB/s"
                          if best_v > 0 else " · 所有源都连不上")
         self._emit(Step.FILES, 0.03, head_msg)
-
-        # ── 装上自适应并发闸门 ──
-        # 以前这里是写死的「外部 32 并发 / 自建站 5 并发」。问题是 32 这个数字
-        # 只在我们的测试链路上合适：cdn.modrinth.com 是按连接限速的，玩家那边
-        # 单连接可能只有 30 KB/s，32 条 = 1 MB/s，465 MB 的首次安装就是 8 分钟起，
-        # 增量更新一个大包也能磨到让人想关掉不玩了。
-        # 现在改成「起点 16，按实测吞吐自己爬，最多 72」，并在日志里留痕：
-        #   [speed] 并发 16→24（1.4 MB/s，加速）   ← 玩家把 launcher.log 发过来就看得懂
-        import net as _net
-        lim = _net.AdaptiveLimiter(
-            start=_CONN_START, cap=_CONN_CAP, floor=_CONN_FLOOR,
-            on_tune=lambda n, bps, why: self.log(
-                f"[speed] 并发 → {n}（{bps / 1048576:.2f} MB/s，{why}）"))
-        _net.set_limiter(lim)
-        lim.start()
-
-        # 单文件拆几块：按「此刻还剩几个文件」现算（split_parts_for）。
-        # 以前是开工时按大文件总数一次性摊死：尾段只剩 1~2 个 60MB 的包时，
-        # 每个也只分到当初算好的那几块，吞吐跌回单连接 ——
-        # 这正是截图里「110/117 · 202 KB/s · 剩 30 秒」那一幕。
-        def _parts_for(fsize: int) -> int:
-            with lock:
-                rem = max(1, total - done_n[0])
-            if fsize < _SPLIT_MIN:
-                return 1
-            return split_parts_for(rem)
-
-        def one(f):
-            self._check_cancel()
+        # ── 候选源按测速快慢排序 → 任务表交给统一下载引擎 ──
+        # 候选顺序沿用原来的：主源 → 可用 mirror → GitHub 代理 → 自家站国内直连，
+        # 再按实测快慢重排（慢而不断的主源以前会把 mirror 永远压在后面）。
+        def _task(f):
             rel = f["path"].lstrip("/").replace("/", os.sep)
             dest = os.path.join(self.game_dir, rel)
-            # 候选源按刚才实测的快慢排序，快的压前面。
-            # 以前是「主源失败才试 mirror」，但只要主源是慢而不断的那种，
-            # 就永远轮不到 mirror —— 这正是「同步模组」卡一小时的原因。
             urls = [f["url"]]
             mi = _usable_mirror(f)
             if mi:
@@ -1022,93 +930,20 @@ class Pipeline:
             urls.extend(net_mod.site_mirrors(f["url"]))   # 自家站文件再挂国内直连候选
             if speeds:
                 urls.sort(key=lambda u: -speeds.get(_host_of(u), -1.0))
-            last_err = None
-            fsize = int(f.get("size") or 0)
-            expect_zero = fsize == 0
-            want_sha = str(f.get("sha1") or "").lower()
-            cert_blocked = False
+            return {"key": f["path"], "dest": dest, "url": f["url"], "urls": urls,
+                    "size": int(f.get("size") or 0),
+                    "sha1": str(f.get("sha1") or "").lower() or None,
+                    "allow_empty": int(f.get("size") or 0) == 0}
 
-            def fetch_one(u):
-                """按需用 Range 分块；分块出问题立刻回退单线程，别卡死整个包。"""
-                parts = _parts_for(fsize)
-                if parts > 1 and "cogcraft.top" in u:
-                    # 自家站 nginx 有 limit_conn perip 8，分块数必须压在它下面，
-                    # 否则一口气 16 条连接直接 429。当前清单里自家站最大文件只有
-                    # 1.1MB（够不到拆块阈值），但哪天自托管大 mod 就会出现，先挡住。
-                    parts = min(parts, 5)
-                if parts > 1:
-                    import net
-                    if net.supports_ranges(u):
-                        try:
-                            net.download_ranges(u, dest, fsize, parts=parts,
-                                                on_chunk=_rx)
-                            return
-                        except Exception as ex:
-                            self.log(f"[split] {f['path']} 分块失败回退单线程：{ex}")
-                _download(u, dest, allow_empty=expect_zero,
-                          expect_size=(fsize or None), on_chunk=_rx)
-
-            for u in urls:
-                try:
-                    fetch_one(u)
-                    with lock:
-                        done_n[0] += 1
-                        got_b[0] += int(f.get("size") or 0)
-                    pct, msg = _prog_msg()
-                    self._emit(Step.FILES, pct, msg)
-                    return
-                except Exception as e:
-                    last_err = e
-                    if _is_cert_err(e):
-                        cert_blocked = True
-                    continue
-            # 所有源都被本机 HTTPS 拦截拆了证书：清单给了 sha1 时跳过证书校验重下一遍，
-            # 下完按 sha1 核对内容（和 [libs] 的兜底同一套口径）。没 sha1 绝不降级。
-            if cert_blocked and want_sha:
-                for u in urls:
-                    try:
-                        _download(u, dest, allow_empty=expect_zero,
-                                  expect_size=(fsize or None), on_chunk=_rx,
-                                  insecure=True)
-                        got = net_mod.sha1_of_file(dest)
-                        if got != want_sha:
-                            raise IOError(f"sha1 不符（期望 {want_sha[:12]}… 实得 {got[:12]}…）")
-                        with lock:
-                            done_n[0] += 1
-                            got_b[0] += int(f.get("size") or 0)
-                            tls_insecure[0] += 1
-                        pct, msg = _prog_msg()
-                        self._emit(Step.FILES, pct, msg)
-                        return
-                    except Exception as e:
-                        last_err = e
-                        try:
-                            os.remove(dest)
-                        except Exception:
-                            pass
-                        continue
-            with lock:
-                errors.append(f"{f['path']}: {last_err}")
-
-        # 分源限流，不是一刀切 5。
-        # 自家站（cogcraft.top）的 limit_conn perip 是 8，守 5 留 3 条余量给
-        # 「重试/换备用地址」，避免自己把自己顶到 429 —— 那 444 个小文件才 8.6 MB，
-        # 并发只为省往返延迟。
-        # 第三方 CDN 完全不受这个限制，但**单连接被限速**，实测 cdn.modrinth.com：
-        #   1 并发 36 KB/s · 8 → 278 · 16 → 478 · 32 → 757 · 64 → 1474 KB/s
-        # 全是 200 无 429，几乎线性放大（说明是每连接限速，不是出口带宽）。
-        # 而清单里 241 个大文件共 891.5 MB 全在这些国外 CDN —— 一刀切 5 并发
-        # 就是「同步模组与配置」那一步要等一小时的主因。
-        # 取 32：891.5 MB 约 20 分钟。不再往上是因为玩家侧是家用 NAT，
-        # 64 条并发连接对路由器不友好，且 modrinth 是公益 CDN，别单 IP 压太狠。
         def _own_host(item):
             return "cogcraft.top" in (item.get("url") or "")
 
-        own = [f for f in plan["download"] if _own_host(f)]
-        ext = [f for f in plan["download"] if not _own_host(f)]
-        # 量大的一头先跑，自家小文件收尾（避免小文件先占满 limit_conn 再等大文件）
-        # 线程数只决定「有多少活能同时在排队」，真正在飞的连接数由闸门说了算，
-        # 所以这里给足（64/6），不会再出现「线程抢坑、坑又不敢开」的两头空转。
+        tasks_all = [_task(f) for f in plan["download"]]
+        # 外部 CDN 的大包先跑、自家站位图小文件收尾；
+        # 线程数只决定「有多少活能同时在排队」，真正在飞的连接数由闸门说了算。
+        tasks = ([t for t in tasks_all if not _own_host(t)]
+                 + [t for t in tasks_all if _own_host(t)])
+
         stop_tick = threading.Event()
 
         def _ticker():
@@ -1118,31 +953,26 @@ class Pipeline:
 
         threading.Thread(target=_ticker, name="files-progress", daemon=True).start()
         try:
-            if ext:
-                # 线程数 = 允许同时在飞的**文件**数。以前这里是 16，闸门开到 48 也永远
-                # 只有 16 个文件在飞 —— 博主证据：cdn.modrinth.com 单连接被限速
-                # ~36–60 KB/s，16 并发只有 ~480 KB/s，玩家看到的就是「几百 KB/s」。
-                # 给到 64（真正在飞的连接数仍由闸门按实测吞吐控制，压狠了会自己降档）。
-                with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
-                    list(ex.map(one, ext))
-            if own:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-                    list(ex.map(one, own))
+            res = downloader.run_tasks(
+                tasks, workers=64, stats=fst,
+                should_stop=self._cancel.is_set, log=self.log,
+                extra_rounds=0, round_pause=0.0,
+                host_caps={"cogcraft.top": downloader.OWN_HOST_CAP})
         finally:
             stop_tick.set()
-            _net.set_limiter(None)
-            lim.stop()
-            st = lim.stats()
-            self.log(f"[speed] 下载结束：并发峰值 {st['peak']}，"
-                     f"当前 {st['limit']}，调档 {st['tunes']} 次")
+        if res.get("stopped"):
+            self._check_cancel()
+        pct, msg = _prog_msg()
+        self._emit(Step.FILES, pct, msg)
 
-        if tls_insecure[0]:
+        if res.get("insecure"):
             self.log("[files] 有 %d 个文件因本机 HTTPS 被拦截，按 sha1 校验下载"
-                     % tls_insecure[0])
-        if errors:
+                     % res["insecure"])
+        errs = res.get("errors") or []
+        if errs:
             raise PipelineError(
-                f"{len(errors)} 个文件下载失败，可以点重试继续（已下载的不会重下）\n"
-                + "\n".join(errors[:6]))
+                f"{len(errs)} 个文件下载失败，可以点重试继续（已下载的不会重下）\n"
+                + "\n".join(errs[:6]))
         self._emit(Step.FILES, 1.0, f"同步完成（{total} 个文件）")
 
     # ────────── 编排 ──────────

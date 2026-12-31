@@ -189,12 +189,25 @@ _IDLE_RECONNECT_SEC = 45.0
 # 每个玩家的链路会自己爬到合适的那一档，而不是照着我们的测试机对齐。
 _GATE = threading.local()      # 每线程的嵌套深度：重定向/重试时别重复占坑
 _LIMITER = None                # 当前这轮安装的闸门（由 pipeline 装上）
+_HOST_CAPS: dict = {}          # host 子串 → Semaphore（按站的连接上限，见 set_host_caps）
 
 
 def set_limiter(lim) -> None:
     """装上/卸下本轮安装用的闸门（None = 不限并发，供测试和单次下载用）。"""
     global _LIMITER
     _LIMITER = lim
+
+
+def set_host_caps(caps: dict | None) -> None:
+    """按 host 子串给连接数封顶。
+
+    自家站（cogcraft.top）的 nginx 有 limit_conn perip 8：一口气 16 条 Range
+    分片会直接 429。这类「按 IP 的硬上限」跟全局并发预算不是一回事 —— 全局
+    闸门按实测吞吐爬，管不了单个站的规矩，所以单列一张表，在闸门里一起占坑。
+    """
+    global _HOST_CAPS
+    _HOST_CAPS = {str(k).lower(): threading.Semaphore(int(v))
+                  for k, v in (caps or {}).items() if int(v) > 0}
 
 
 def get_limiter():
@@ -318,18 +331,37 @@ class AdaptiveLimiter:
                     "bps": self._last_bps}
 
 
-def _gate_enter() -> None:
+def _gate_enter(host: str = "") -> None:
+    """占一个连接坑：先过按站上限（有的话），再过全局闸门。"""
     d = getattr(_GATE, "depth", 0)
-    if d == 0 and _LIMITER is not None:
-        _LIMITER.acquire()
     _GATE.depth = d + 1
+    if d != 0:
+        return
+    semi = None
+    h = (host or "").lower()
+    if _HOST_CAPS and h:
+        for k, s in _HOST_CAPS.items():
+            if k in h:
+                semi = s
+                break
+    if semi is not None:
+        semi.acquire()          # 先等站的上限，别占着全局名额干等
+    _GATE.sem = semi
+    if _LIMITER is not None:
+        _LIMITER.acquire()
 
 
 def _gate_exit() -> None:
     d = getattr(_GATE, "depth", 1) - 1
     _GATE.depth = d
-    if d == 0 and _LIMITER is not None:
+    if d != 0:
+        return
+    if _LIMITER is not None:
         _LIMITER.release()
+    s = getattr(_GATE, "sem", None)
+    _GATE.sem = None
+    if s is not None:
+        s.release()
 
 
 
@@ -558,7 +590,7 @@ def _http_get_stream(url: str, timeout: float, chunk: int, sink,
     # 是为了让「文件级并发」和「单文件分块」共用同一份连接预算 ——
     # 否则 32 个 worker 各拆 3 块就是 96 条连接，谁也不知道实际在飞几条。
     # 重定向会递归进来，靠 _GATE.depth 避免同一线程重复占坑（否则会自己等死自己）。
-    _gate_enter()
+    _gate_enter(host)
     conn = _pooled_conn(scheme, host, port, timeout, insecure)
     try:
         hdrs = {
@@ -995,7 +1027,9 @@ def download_ranges(url: str, dest: str, total: int, parts: int = 16,
     """
     prefer_ipv4()
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-    parts = max(1, min(parts, max(1, total // (1 << 20))))   # 每块至少 1MB
+    # 每块至少 256KB：再小手工握手/拼接的开销就吃掉收益了。
+    # （以前是 1MB —— 2MB 的包只能拆 2 片，尾巴上根本拉不起并发。）
+    parts = max(1, min(parts, max(1, total // (256 << 10))))
     if parts == 1:
         return _download_to(url, dest, timeout, 3, chunk, on_chunk,
                             False, insecure)

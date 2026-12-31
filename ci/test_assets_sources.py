@@ -70,23 +70,27 @@ try:
 finally:
     assets_mod._get = orig_get
 
-print("== 3) 一轮失败自动补轮")
+print("== 3) 一轮失败自动补轮（走统一下载引擎）")
+import net as net_mod  # noqa: E402
+orig_dl, orig_sr = net_mod.download_to, net_mod.supports_ranges
 with tempfile.TemporaryDirectory() as gd:
+    payload2 = payload + b"2"
+    sha2 = hashlib.sha1(payload2).hexdigest()
+    by_hash = {sha: payload, sha2: payload2}
     misses = {}
-    calls = {"n": 0}
 
-    def flaky_verified(urls, sha1=None, size=None, **kw):
-        calls["n"] += 1
-        misses.setdefault(sha1, 0)
-        misses[sha1] += 1
-        if misses[sha1] == 1:                 # 第一轮全挂
+    def flaky_download(url, dest, **kw):
+        h = next(k for k in by_hash if k in url)
+        misses[h] = misses.get(h, 0) + 1
+        if misses[h] <= 3:                    # 三个候选源在第一轮全挂
             raise OSError("timed out")
-        return payload                    # 第二轮就好了
+        with open(dest, "wb") as f:
+            f.write(by_hash[h])
 
     try:
-        assets_mod._get_verified = flaky_verified
-        objs = {"a": {"hash": sha, "size": len(payload)},
-                "b": {"hash": hashlib.sha1(payload + b"2").hexdigest(), "size": len(payload) + 1}}
+        net_mod.download_to = flaky_download
+        net_mod.supports_ranges = lambda u: False
+        objs = {"a": {"hash": sha, "size": len(payload)}, "b": {"hash": sha2, "size": len(payload2)}}
         st = {}
         r = assets_mod.download_objects(objs, gd, workers=2, stats=st)
         check("自动补轮后全下完", r["error_count"] == 0 and r["downloaded"] == 2
@@ -97,7 +101,8 @@ with tempfile.TemporaryDirectory() as gd:
         check("文件都落盘", all(os.path.isfile(os.path.join(gd, "assets", "objects", o["hash"][:2], o["hash"]))
                              for o in objs.values()))
     finally:
-        assets_mod._get_verified = orig_verified
+        net_mod.download_to = orig_dl
+        net_mod.supports_ranges = orig_sr
 
 print("== 4) 取消要立刻收手")
 with tempfile.TemporaryDirectory() as gd:
@@ -111,8 +116,11 @@ asrc = open(os.path.join(ROOT, "engine", "assets.py"), encoding="utf-8").read()
 check("assets 里不再有「每 200 个才回调」", '% 200 == 0' not in asrc)
 check("assets 不再只认 bmclapi2 单源（无 BMCLAPI}/assets/ 拼接）", "BMCLAPI}/assets/" not in asrc)
 check("step_assets 起 1 秒 ticker 推进度", "assets-progress" in psrc and "stats=stats" in psrc)
-check("step_assets 装了自适应闸门", "[assets] 并发 →" in psrc and "set_limiter(lim)" in psrc)
+dsrc = open(os.path.join(ROOT, "engine", "downloader.py"), encoding="utf-8").read()
+check("闸门收进引擎（pipeline 不再自己装）",
+      "AdaptiveLimiter" in dsrc and "AdaptiveLimiter" not in psrc and "set_limiter(lim)" in dsrc)
 check("step_assets 传了 should_stop（取消能收手）", "should_stop=self._cancel.is_set" in psrc)
+check("step_assets 传了 log 给引擎（[speed] 留痕）", "log=self.log" in psrc)
 
 print()
 if fails:

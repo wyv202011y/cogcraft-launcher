@@ -57,6 +57,16 @@ STEP_LABELS = {
 # 一次完整安装（不含 mods）大约占这么多
 BASE_INSTALL_BYTES = 1200 * 1024 * 1024
 
+# 代码内置的安装器 sha1，与清单的 modloader.installer_sha1 互为备份。
+# 为什么要有：_fetch_installer 只有在知道 sha1 时才敢开「跳过证书校验」那一档；
+# 而清单本身也走 HTTPS —— 证书被中间设备拦住时清单永远刷不到新（一直用旧缓存），
+# 旧缓存里没有 installer_sha1 → 兜底档永远不开 → 所有源全倒 TLS 后直接停。
+# 2026-12-31 玩家机实测就是这个死锁（launcher.log 里每个源只有一条正常校验的失败）。
+# 换加载器版本时记得在这里补一行（sha1 必须和清单一致，别手抄，按下载到的 jar 算）。
+_KNOWN_INSTALLER_SHA1 = {
+    "21.1.268": "616fbe33217edd12e7a74b0264176efa831a1cdd",
+}
+
 
 class PipelineError(Exception):
     pass
@@ -265,15 +275,23 @@ class Pipeline:
                 out.append((u, tmo))
         return out
 
-    def _fetch_installer(self, dest: str) -> str:
-        """下载 NeoForge 安装器：多源轮换 + 按清单 sha1 钉死内容。
+    def _installer_sha1(self) -> str:
+        """清单说的安装器 sha1；清单里没有（旧缓存）就用代码内置的那份。"""
+        want = str((self.mf.get("modloader") or {}).get("installer_sha1") or "").strip().lower()
+        if want:
+            return want
+        return _KNOWN_INSTALLER_SHA1.get(str(self.loader_version or "").strip(), "").lower()
 
-        TLS 校验失败时允许降级 skip-verify，但**前提是清单里有 installer_sha1**
+    def _fetch_installer(self, dest: str) -> str:
+        """下载 NeoForge 安装器：多源轮换 + 按 sha1 钉死内容。
+
+        TLS 校验失败时允许降级 skip-verify，但**前提是知道 installer_sha1**
         —— 内容的正确性由哈希保证，不再依赖那条走不通的证书链。
-        没有哈希就绝不降级，宁可报错。
+        哈希来源：清单优先，清单没有就退到代码内置的 _KNOWN_INSTALLER_SHA1。
+        都没有就绝不降级，宁可报错。
         """
         import net
-        want = str((self.mf.get("modloader") or {}).get("installer_sha1") or "").strip().lower()
+        want = self._installer_sha1()
         errs: list[str] = []
         for url, tmo in self._installer_sources():
             host = url.split("/")[2] if "//" in url else url
@@ -298,7 +316,11 @@ class Pipeline:
                 except Exception as e:
                     errs.append(f"{tag}: {type(e).__name__}: {e}")
                     self.log("[installer] 失败 " + errs[-1])
-        raise PipelineError("拿不到 NeoForge 安装器（所有源都失败）：\n  " + "\n  ".join(errs))
+        msg = "拿不到 NeoForge 安装器（所有源都失败）：\n  " + "\n  ".join(errs)
+        if any("CERTIFICATE_VERIFY_FAILED" in e for e in errs):
+            msg += ("\n提示：这台机器的 HTTPS 被中间设备拦了（杀毒软件的「HTTPS 扫描」/ 加速器 / "
+                    "代理 / 校园网网关）。把启动器加进白名单或关掉那类功能，再点「重试」。")
+        raise PipelineError(msg)
 
     # ────────── 1. 磁盘 ──────────
 

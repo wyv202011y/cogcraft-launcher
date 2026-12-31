@@ -48,7 +48,7 @@ import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.31"
+VERSION = "1.2.32"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -2860,12 +2860,26 @@ def main():
         _wv = "?"
         try:
             import webview as _wvmod
-            _wv = getattr(_wvmod, "__version__", "?")
+            _wv = getattr(_wvmod, "__version__", "")
+            if not _wv:
+                try:
+                    from webview._version import __version__ as _wvv   # 6.x 只在这里导出
+                    _wv = _wvv
+                except Exception:
+                    _wv = "?"
         except Exception as _e:
             _wv = "import失败:" + str(_e)
+        # WebView2 Runtime 版本：出「白窗 / loaded 事件不来」时，第一个要对照的信息
+        # （上游 pywebview #1962 就是 159.x 才冒出来的）。
+        _wv2 = ""
+        if sys.platform == "win32":
+            try:
+                _wv2 = " · WebView2=" + (wincompat._webview2_pv() or "缺")
+            except Exception:
+                _wv2 = ""
         api._log(
             f"[boot] cogcraft {VERSION} · {_pf.system()} {_pf.release()} · py{sys.version_info.major}.{sys.version_info.minor}"
-            f" · frozen={bool(getattr(sys, 'frozen', False))} · pywebview={_wv}"
+            f" · frozen={bool(getattr(sys, 'frozen', False))} · pywebview={_wv}{_wv2}"
             f" · data={appdata_dir()}"
         )
     except Exception:
@@ -2901,6 +2915,62 @@ def main():
         win.events.closing += api._on_closing
     except Exception as e:
         api._log(f"[quit] 挂窗口关闭事件失败（信号仍然有效）：{e}")
+
+    # pywebview 的日志（WebView2 初始化失败、事件异常…）默认只进 stderr —— 冻结包没有
+    # 控制台，玩家报「白窗 / loaded 事件不来」时看不到真凶。接进 launcher.log。
+    try:
+        import logging as _logging
+
+        _lg = _logging.getLogger("pywebview")
+        _lg.setLevel(_logging.INFO)
+        if not any(getattr(h, "_cogcraft_log", False) for h in _lg.handlers):
+            class _LauncherLogHandler(_logging.Handler):
+                _cogcraft_log = True
+
+                def emit(self, record):
+                    try:
+                        api._log("[pywebview] " + self.format(record))
+                    except Exception:
+                        pass
+
+            _lh = _LauncherLogHandler()
+            _lh.setFormatter(_logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+            _lg.addHandler(_lh)
+    except Exception as _e:
+        api._log(f"[boot] 挂 pywebview 日志失败（忽略）：{_e}")
+
+    # 看门狗：WebView2 的 NavigationCompleted 偶尔不回 Python（pywebview #1962，Runtime 159
+    # 上报的）：loaded 事件永远不 set → 窗口空白、evaluate_js 等 20 秒抛 Main window
+    # failed to start。等 12 秒没来就自己补一次注入，不等 NavigationCompleted 钩子。
+    def _loaded_watchdog():
+        try:
+            ev = win.events
+            for _ in range(24):
+                if ev.loaded.is_set():
+                    return
+                time.sleep(0.5)
+            if ev.before_load.is_set():
+                api._log("[boot] loaded 事件 12 秒没到（before_load 已到，等它自己走完）")
+                return
+            api._log("[boot] 窗口 12 秒没触发 loaded 事件：NavigationCompleted 没回传，主动补注入")
+            if sys.platform != "win32":
+                return
+            from webview.util import inject_pywebview
+            inject_pywebview("edgechromium", win)
+            for _ in range(20):
+                if ev.loaded.is_set():
+                    api._log("[boot] 主动补注入成功，界面已就绪")
+                    return
+                time.sleep(0.5)
+            api._log("[boot] 主动补注入后 loaded 仍没来：WebView2 页面没响应")
+        except Exception as e:
+            try:
+                api._log(f"[boot] loaded 看门狗异常（忽略）：{e}")
+            except Exception:
+                pass
+
+    api._run_bg(_loaded_watchdog)
+
     # 窗口起来之后如果桥接炸了，异常只会打到看不见的 stderr —— 兜住写进日志
     try:
         webview.start(debug=bool(os.environ.get("COGCRAFT_DEBUG")))

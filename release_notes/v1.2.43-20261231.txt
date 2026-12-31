@@ -1,0 +1,3 @@
+· 崩溃日志自动脱敏：导出文件、工单正文、log_tail 里的 --accessToken / --uuid / --xuid / --clientId、JSON 的 token 字段、Authorization: Bearer 一律抹成 [已隐藏]（启动命令行日志同样打码）
+· 崩溃日志开头加一行提示：只发给 CogCraft 管理人员，或通过官网工单 https://www.cogcraft.top 提交，别发到群聊/论坛
+· 修资源目录选到盘根（如 D:）时路径丢反斜杠变成 D:cogcraft-client（测试模式 D:cogcraft-client-test），导致启动报 ClassNotFoundException: cpw.mods.bootstraplauncher.BootstrapLauncher；老设置会自动补全

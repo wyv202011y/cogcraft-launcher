@@ -48,7 +48,7 @@ import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.42"
+VERSION = "1.2.43"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -275,6 +275,44 @@ def probe_addr(addr: str, timeout: float = 1.2) -> bool:
 GAME_DIR_LEAFS = ("client", "cogcraft-client")
 
 
+def mask_cmd_for_log(cmd):
+    """日志里的启动命令先打码：--accessToken 的值、--uuid/--xuid/--clientId 全隐掉。
+
+    崩溃日志会把 launcher.log 的尾巴一起装进去，玩家随手就发到群里 ——
+    2026-12-31 那份崩溃日志里就带着完整的 --accessToken 和 --uuid。
+    """
+    out = list(cmd)
+    secret = ("--accessToken", "--uuid", "--xuid", "--clientId", "--session")
+    i = 0
+    while i < len(out):
+        a = out[i]
+        if a in secret and i + 1 < len(out):
+            out[i + 1] = "[已打码]"
+            i += 2
+            continue
+        for k in secret:
+            if a.startswith(k + "="):
+                out[i] = k + "=[已打码]"
+        i += 1
+    return out
+
+
+def fix_drive_relative(p: str) -> str:
+    r"""把 `D:` / `D:cogcraft-client` 这种「盘符相对路径」补成 `D:\...`。
+
+    Windows 语义里 `D:cogcraft-client` 不是绝对路径，意思是「D 盘**当前目录**下的
+    cogcraft-client」—— 它会跟着进程当前目录飘。玩家在目录选择框里直接选整个盘根
+    （框返回的就是 `D:`）时，os.path.join("D:", "cogcraft-client") 正会拼出这个东西：
+    资源下到一个飘忽的位置，Java 启动时 -p 模块路径里的 jar 全找不到 →
+    `Unknown module: cpw.mods.securejarhandler` + `ClassNotFoundException:
+    cpw.mods.bootstraplauncher.BootstrapLauncher`（1.2.42 有人踩过）。
+    只做字符串处理，Linux 上也能单测。
+    """
+    if len(p) >= 2 and p[1] == ":" and (len(p) == 2 or p[2] not in ("\\", "/")):
+        return p[:2] + os.sep + p[2:].lstrip("\\/")
+    return p
+
+
 def target_game_dir(sel: str) -> str:
     r"""只做字符串归一，不碰文件系统 —— 这样在 Linux/mac 上也能被测。
 
@@ -282,11 +320,17 @@ def target_game_dir(sel: str) -> str:
     反斜杠和盘符，会把 `D:\Games` 当成一个普通文件名。
     """
     s = (sel or "").strip().strip('"').strip()
-    s = s.replace("/", os.sep).replace("\\", os.sep).rstrip(os.sep)
+    s = s.replace("/", os.sep).replace("\\", os.sep)
+    s = fix_drive_relative(s)
+    s = s.rstrip(os.sep)
+    if len(s) == 2 and s[1] == ":":          # 光秃秃的盘根 `D:` → `D:\`
+        s += os.sep
     if not s:
         return ""
-    leaf = s.split(os.sep)[-1].lower()
-    return s if leaf in GAME_DIR_LEAFS else os.path.join(s, "cogcraft-client")
+    leaf = s.rstrip(os.sep).split(os.sep)[-1].lower()
+    if leaf in GAME_DIR_LEAFS:
+        return s
+    return s.rstrip(os.sep) + os.sep + "cogcraft-client"
 
 
 def load_settings() -> dict:
@@ -776,6 +820,9 @@ class Api:
         绝不复用 client/ —— 两套清单的模组集不同，共用目录会让两边互相判无效。
         """
         base = self.settings.get("game_dir") or os.path.join(appdata_dir(), "client")
+        # 老版本存下过盘符相对路径（`D:cogcraft-client`，选盘根时拼出来的坏值）：
+        # 这里就地补全，老设置也能自愈。
+        base = fix_drive_relative(base)
         if self.mode() != "test":
             return base
         # 测试资源 = 同级的 <base>-test。默认 base 叫 client，结果就是老路径 client-test；
@@ -2858,7 +2905,7 @@ class Api:
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         # 完整命令进日志。秒退（退出码非 0）时这是唯一能看出「为什么」的东西：
         # 玩家机器上没有控制台，之前 stdout/stderr 直接丢 DEVNULL，什么都留不下。
-        self._log("[launch] " + " ".join(shlex.quote(c) for c in cmd))
+        self._log("[launch] " + " ".join(shlex.quote(c) for c in mask_cmd_for_log(cmd)))
         err_path = os.path.join(appdata_dir(), "game-stderr.log")
         try:
             err_fh = open(err_path, "w", encoding="utf-8", errors="replace")

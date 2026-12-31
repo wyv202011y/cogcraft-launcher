@@ -28,6 +28,41 @@ CRASH_SIGN_KEY = b"cogcraft-crash-v1:8f3c1a7e5b2d49f0a6c8e1d3b5f7a9c2"
 CRASH_SIGN_PREFIX = "COGCRAFT-CRASH-V1"
 
 
+# ── 凭据脱敏 ─────────────────────────────────────────────────────────────────
+# 2026-12-31：一份外发的崩溃日志里带着玩家完整的 `--accessToken` / `--uuid`
+# （来自启动命令行，被 launcher.log 原样记下来了）。崩溃日志是要往群里/工单发的，
+# 组装时统一抹掉：命令行参数、JSON 字段、Authorization 头都过一遍。
+_SECRET_FLAGS = ("--accessToken", "--clientToken", "--session", "--uuid", "--xuid",
+                 "--clientId", "--password")
+_SECRET_KEYS = ("accessToken", "clientToken", "session", "refreshToken", "token",
+                "password")
+REDACT_MASK = "[已隐藏]"
+# 外发提示：必须写在报告开头，玩家照不照做至少看见了。
+PRIVACY_NOTICE = ("⚠️ 本文件含账号/系统信息，凭据已自动隐藏；请只发给 CogCraft 管理人员，"
+                  "或通过官网工单 https://www.cogcraft.top 提交，不要发到群聊/论坛。")
+
+
+def redact_sensitive(text: str) -> str:
+    """把崩溃日志里的账号凭据抹掉（命令行参数 / JSON 字段 / Bearer 头）。"""
+    if not text:
+        return text
+    out = text
+    for k in _SECRET_FLAGS:
+        # `--accessToken abc`  （后面不能紧跟 --，否则是缺值）
+        out = re.sub(r"(?i)(" + re.escape(k) + r")(\s+)(?!--)\S+",
+                     r"\1\2" + REDACT_MASK, out)
+        # `--accessToken=abc`
+        out = re.sub(r"(?i)(" + re.escape(k) + r"=)(\S+)",
+                     r"\1" + REDACT_MASK, out)
+    for k in _SECRET_KEYS:
+        # "accessToken": "abc"
+        out = re.sub(r'(?i)("' + re.escape(k) + r'"\s*:\s*")([^"]*)(")',
+                     r"\1" + REDACT_MASK + r"\3", out)
+    # Authorization: Bearer xxx
+    out = re.sub(r"(?i)(Bearer\s+)\S+", r"\1" + REDACT_MASK, out)
+    return out
+
+
 def sign_payload(text: str) -> str:
     """HMAC-SHA256(payload) 取前 32 位 hex —— 崩溃报告/上传请求的加密标识。"""
     return hmac.new(CRASH_SIGN_KEY, (text or "").encode("utf-8", "replace"),
@@ -177,6 +212,7 @@ def build(game_dir: str, state: dict, launcher_ver: str = "0.1.0") -> dict | Non
     if not got:
         return None
     path, text = got
+    text = redact_sensitive(text)          # 凭据不外发（accessToken / uuid 等）
     kind, reason = classify(text)
     hw = (state.get("hardware") or {})
     bench = (state.get("bench") or {})
@@ -346,6 +382,7 @@ def collect_export(game_dir: str, state: dict, launcher_ver: str, code: int | No
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     lines = [
         "════════ CogCraft 崩溃日志 ════════",
+        PRIVACY_NOTICE,
         f"时间：{ts}",
         f"启动器：{launcher_ver} · {_pf.system()} {_pf.release()} {_pf.machine()}",
         f"客户端：{variant}（{mods_count} 模组）",
@@ -378,7 +415,8 @@ def collect_export(game_dir: str, state: dict, launcher_ver: str, code: int | No
     if launcher_text.strip():
         lines += ["", "──────── 启动器日志（launcher.log 末尾）────────", launcher_text]
 
-    body = "\n".join(lines) + "\n"
+    # 凭据脱敏：崩溃报告 / stderr / launcher.log 尾部都可能带命令行或令牌，统一抹掉。
+    body = redact_sensitive("\n".join(lines) + "\n")
     # 加密标识头：首行 COGCRAFT-CRASH-V1 <hmac>，hmac 对「标识行之后的正文」计算。
     # 官网工单系统识别到这个头才允许上传；后台下载到的报告也靠它鉴别来自客户端。
     text = sign_header(body) + "\n" + body

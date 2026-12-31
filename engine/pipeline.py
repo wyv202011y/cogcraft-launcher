@@ -236,7 +236,10 @@ class Pipeline:
         读 stdout 的循环永远等不到下一行，进程就永远不响应退出。
         """
         self.cancel()
-        p = self._proc
+        # _proc 只在「安装器真的跑起来」时才会赋值；启动器刚打开就点退出时它还
+        # 不存在，以前直接 self._proc 会抛 AttributeError，日志里就是那句
+        # 「[quit] 停手动作失败（忽略）：'Pipeline' object has no attribute '_proc'」。
+        p = getattr(self, "_proc", None)
         if p is not None:
             try:
                 p.kill()
@@ -630,13 +633,18 @@ class Pipeline:
         lib_stop = threading.Event()
 
         def _lib_ticker():
+            prev_t, prev_b = time.time(), 0
             while not lib_stop.wait(1.0):
                 total = lib_stats.get("total") or 0
                 got = lib_stats.get("done") or 0
+                nb = int(lib_stats.get("bytes") or 0)
+                now = time.time()
+                spd = (nb - prev_b) / max(0.2, now - prev_t)
+                prev_t, prev_b = now, nb
                 pct = (got / total) if total else 0.0
                 self._emit(Step.LIBRARIES, 0.3 + pct * 0.55,
-                           f"{got}/{total} 个运行库 · "
-                           f"{(lib_stats.get('bytes') or 0) / 1048576:.0f} MB")
+                           f"{got}/{total} 个运行库 · {nb / 1048576:.0f} MB · "
+                           f"{spd / 1048576:.1f} MB/s")
 
         threading.Thread(target=_lib_ticker, name="libs-progress", daemon=True).start()
         try:
@@ -770,18 +778,24 @@ class Pipeline:
         stop_tick = threading.Event()
 
         def _ticker():
-            # 1 秒一跳。以前是每 200 个对象才回调一次（3400 = 17×200），
+            # 1 秒一跳 + 实时速度。以前是每 200 个对象才回调一次（3400 = 17×200），
             # 中间界面一动不动，玩家看到的就是「卡在 3400」。
+            prev_t, prev_b = time.time(), 0
             while not stop_tick.wait(1.0):
                 total = stats.get("total") or 0
                 done = stats.get("done") or 0
+                nb = int(stats.get("bytes") or 0)
+                now = time.time()
+                spd = (nb - prev_b) / max(0.2, now - prev_t)
+                prev_t, prev_b = now, nb
                 pct = (done / total) if total else 0.0
                 self._emit(Step.ASSETS, 0.05 + pct * 0.95,
-                           f"{done}/{total} 个 · {(stats.get('bytes') or 0) / 1048576:.0f} MB")
+                           f"{done}/{total} 个 · {nb / 1048576:.0f} MB · "
+                           f"{spd / 1048576:.1f} MB/s")
 
         threading.Thread(target=_ticker, name="assets-progress", daemon=True).start()
         try:
-            r = download_objects(objects, self.game_dir, workers=32, stats=stats,
+            r = download_objects(objects, self.game_dir, workers=64, stats=stats,
                                  should_stop=self._cancel.is_set)
         finally:
             stop_tick.set()

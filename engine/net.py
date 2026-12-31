@@ -787,12 +787,14 @@ def get_bytes(url: str, timeout: float = 30.0, retries: int = 3,
 
 
 def get_bytes_pooled(url: str, timeout: float = 30.0, retries: int = 3,
-                     ok_codes: tuple[int, ...] = (200, 206)) -> bytes:
+                     ok_codes: tuple[int, ...] = (200, 206),
+                     insecure: bool = False) -> bytes:
     """取小文件内容，但**复用连接**（keep-alive）。
 
     专门给「几千个小文件」那种场景用（MC 的 assets 3913 个对象、200+ 个配置）。
     每个文件新建一条 TLS 连接的话，光握手就是 2×RTT×N：60ms 下 3913 个对象仅握手
     就要 8 分钟；复用连接后每轮只剩 1 个 RTT，实测同一台机器上整步快 3～5 倍。
+    insecure=True 只在调用方拿到内容 sha1、下载完会核对时用（同 download_to）。
     """
     last: Exception | None = None
     for i in range(max(1, retries)):
@@ -802,7 +804,7 @@ def get_bytes_pooled(url: str, timeout: float = 30.0, retries: int = 3,
             _buf.extend(b)
 
         try:
-            _http_get_stream(url, timeout, 1 << 18, _sink)
+            _http_get_stream(url, timeout, 1 << 18, _sink, insecure=insecure)
             return bytes(buf)
         except Exception as e:
             last = e
@@ -819,7 +821,8 @@ def get_bytes_pooled(url: str, timeout: float = 30.0, retries: int = 3,
         def _sink2(b, _buf=buf):
             _buf.extend(b)
 
-        _http_get_stream(alt, min(timeout, LAN_TIMEOUT), 1 << 18, _sink2)
+        _http_get_stream(alt, min(timeout, LAN_TIMEOUT), 1 << 18, _sink2,
+                         insecure=insecure)
         return bytes(buf)
     raise last
 

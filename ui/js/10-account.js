@@ -113,8 +113,13 @@ function bindShowCode(box, r, opts){
 
   const ops = $('bindOps');
   bindBtn(ops, '复制', async (b) => {
-    try { await api.copy_text(line); b.textContent = '已复制'; }
-    catch (e){ b.textContent = '请手动复制'; }
+    // 必须看后端返回的 ok：以前只要调用没抛异常就显示「已复制」——剪贴板其实是空的
+    let ok = false;
+    try { const r = await api.copy_text(line); ok = !!(r && r.ok); } catch (e) {}
+    if (!ok){
+      try { await navigator.clipboard.writeText(line); ok = true; } catch (e) {}
+    }
+    b.textContent = ok ? '已复制' : '请手动复制';
     setTimeout(() => { b.textContent = '复制'; }, 1600);
   });
   bindBtn(ops, '换一个', () => bindStart(box, opts));

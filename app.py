@@ -48,7 +48,7 @@ import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.35"
+VERSION = "1.2.36"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -353,6 +353,60 @@ def os_theme() -> str:
         return "dark" if "dark" in (out.stdout or "").lower() else "light"
     except Exception:
         return "dark"
+
+
+def _win_clipboard_set(text: str) -> bool:
+    """Windows 剪贴板（CF_UNICODETEXT），纯 ctypes，不依赖 tkinter。
+
+    1.2.35 的 copy_text 在 Windows 分支里 `cmds = []` —— 什么都没做，全靠 tkinter
+    兜底；冻结包里 Tk 要么起不来、要么内容留不住，界面上「复制验证码」点了显示
+    「已复制」其实剪贴板是空的（玩家去 QQ 粘贴出来没东西）。直接调 Win32 API。
+    剪贴板可能被别的程序短暂占着（OpenClipboard 返回 0），所以重试半秒。
+    """
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    # 64 位下必须声明 restype/argtypes，否则指针会被截成 32 位
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    opened = False
+    for _ in range(20):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        return False
+    try:
+        user32.EmptyClipboard()
+        data = (text + "\0").encode("utf-16-le")
+        h = kernel32.GlobalAlloc(0x0002, len(data))     # GMEM_MOVEABLE
+        if not h:
+            return False
+        p = kernel32.GlobalLock(h)
+        if not p:
+            kernel32.GlobalFree(h)
+            return False
+        ctypes.memmove(p, data, len(data))
+        kernel32.GlobalUnlock(h)
+        if not user32.SetClipboardData(13, h):          # CF_UNICODETEXT
+            kernel32.GlobalFree(h)
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
 
 
 class Api:
@@ -1401,6 +1455,13 @@ class Api:
         if sys.platform == "darwin":
             cmds = [["pbcopy"]]
         elif sys.platform.startswith("win"):
+            # 老代码这里是个空列表，全靠下面的 tkinter 兜底 —— 冻结包里 Tk 起不来/内容
+            # 留不住，按钮成了「假的」。现在直接走 Win32 剪贴板 API。
+            try:
+                if _win_clipboard_set(t):
+                    return {"ok": True}
+            except Exception as e:
+                self._log(f"[clip] Windows 剪贴板写入失败：{e!r}")
             cmds = []
         else:
             cmds = [["xclip", "-selection", "clipboard"], ["xsel", "-ib"], ["wl-copy"]]
@@ -2306,7 +2367,10 @@ class Api:
         """弹系统目录选择框，只返回选择结果，不改任何设置。"""
         if sys.platform != "win32":
             return {"error": "这个版本只在 Windows 上支持改位置"}
-        if self.busy or self.proc is not None:
+        # 「正在下载/启动」的判据是 _busy 这把锁（start / launch 拿到它才开工）。
+        # 以前这里写的 self.busy 根本没这个属性 → AttributeError → 点「更改…」
+        # 直接抛错，一个对话框都不弹（界面上就是「假按钮」，1.2.35 的日志里也没有任何 [gamedir] 行）。
+        if self._busy.locked() or self.proc is not None:
             return {"error": "正在下载或游戏进行中，等结束后再改"}
         try:
             import webview as _wv
@@ -2354,7 +2418,10 @@ class Api:
     def _set_game_dir_now(self, path: str) -> dict:
         if sys.platform != "win32":
             return {"error": "这个版本只在 Windows 上支持改位置"}
-        if self.busy or self.proc is not None:
+        # 「正在下载/启动」的判据是 _busy 这把锁（start / launch 拿到它才开工）。
+        # 以前这里写的 self.busy 根本没这个属性 → AttributeError → 点「更改…」
+        # 直接抛错，一个对话框都不弹（界面上就是「假按钮」，1.2.35 的日志里也没有任何 [gamedir] 行）。
+        if self._busy.locked() or self.proc is not None:
             return {"error": "正在下载或游戏进行中，等结束后再改"}
         raw = (path or "").strip().strip('"')
         if not raw:

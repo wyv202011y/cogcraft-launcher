@@ -417,9 +417,11 @@ function bindQQStep(){
     hint._t = setTimeout(function(){ hint.className = 'qqhint'; }, 2800);
   };
   $('qqCopy').onclick = async function(){
-    // 冻结包里是 file:// 环境，navigator.clipboard 常被判为非安全上下文，所以留一条退路
+    // 优先走后端剪贴板（Windows 是 Win32 API，macOS 是 pbcopy）；拿不到再退回页面通道
     let ok = false;
-    try { await navigator.clipboard.writeText(QQ_GROUP); ok = true; } catch (e) {}
+    try { const r = await api.copy_text(QQ_GROUP); ok = !!(r && r.ok); } catch (e) {}
+    // 冻结包里是 file:// 环境，navigator.clipboard 常被判为非安全上下文，所以留一条退路
+    if (!ok) { try { await navigator.clipboard.writeText(QQ_GROUP); ok = true; } catch (e) {} }
     if (!ok){
       try {
         const ta = document.createElement('textarea');

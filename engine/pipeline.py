@@ -17,6 +17,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -193,6 +194,15 @@ def _download(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
                            on_chunk=on_chunk,
                            allow_empty=allow_empty, insecure=insecure,
                            expect_size=expect_size)
+
+
+def _is_cert_err(e: BaseException) -> bool:
+    """本机 HTTPS 被拆包（证书校验失败）的异常。net 会把 SSL 错误包成
+    OSError("下载失败 ... [SSL: CERTIFICATE_VERIFY_FAILED] ...")，所以还得看文本。"""
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return True
+    s = str(e)
+    return "CERTIFICATE_VERIFY_FAILED" in s or "certificate verify failed" in s
 
 
 class Pipeline:
@@ -692,7 +702,9 @@ class Pipeline:
         from assets import ensure_asset_index, download_objects
 
         self._emit(Step.ASSETS, 0.02, "获取资源索引…")
-        index_id, index = ensure_asset_index(self.mc_version, self.game_dir)
+        stat: dict = {}
+        index_id, index = ensure_asset_index(self.mc_version, self.game_dir,
+                                             stat=stat)
         objects = index.get("objects") or {}
         if not objects:
             raise PipelineError("资源索引为空，服务器可能返回了错误内容")
@@ -705,6 +717,10 @@ class Pipeline:
                        f"{done}/{total} 个 · {nbytes / 1048576:.0f} MB")
 
         r = download_objects(objects, self.game_dir, workers=16, progress=cb)
+        n_insecure = int(r.get("insecure") or 0) + int(stat.get("insecure") or 0)
+        if n_insecure:
+            # 和 [libs] 那条同一套口径：本机 HTTPS 被拆了，但内容都按 sha1 核对过
+            self.log("[assets] 有 %d 个资源因本机 HTTPS 被拦截，按 sha1 校验下载" % n_insecure)
         if r.get("error_count"):
             raise PipelineError(
                 f"{r['error_count']} 个资源下载失败，点重试可续传（已下载的会跳过）\n"
@@ -758,6 +774,7 @@ class Pipeline:
         t_start = [time.time()]     # 算平均速率/剩余时间用（进度的「还有多久」）
         lock = threading.Lock()
         errors: list[str] = []
+        tls_insecure = [0]      # 靠「跳过证书校验 + sha1 核对」才下成功的文件数
 
         # 进度原来只在「文件完成」时刷一次。碰上 65MB 的大文件屏幕几分钟不动；
         # ETA 又是拿「已完成字节 ÷ 总耗时」算，刚起步只完成一个小文件时会算出
@@ -869,6 +886,8 @@ class Pipeline:
             last_err = None
             fsize = int(f.get("size") or 0)
             expect_zero = fsize == 0
+            want_sha = str(f.get("sha1") or "").lower()
+            cert_blocked = False
 
             def fetch_one(u):
                 """按需用 Range 分块；分块出问题立刻回退单线程，别卡死整个包。"""
@@ -901,7 +920,34 @@ class Pipeline:
                     return
                 except Exception as e:
                     last_err = e
+                    if _is_cert_err(e):
+                        cert_blocked = True
                     continue
+            # 所有源都被本机 HTTPS 拦截拆了证书：清单给了 sha1 时跳过证书校验重下一遍，
+            # 下完按 sha1 核对内容（和 [libs] 的兜底同一套口径）。没 sha1 绝不降级。
+            if cert_blocked and want_sha:
+                for u in urls:
+                    try:
+                        _download(u, dest, allow_empty=expect_zero,
+                                  expect_size=(fsize or None), on_chunk=_rx,
+                                  insecure=True)
+                        got = net_mod.sha1_of_file(dest)
+                        if got != want_sha:
+                            raise IOError(f"sha1 不符（期望 {want_sha[:12]}… 实得 {got[:12]}…）")
+                        with lock:
+                            done_n[0] += 1
+                            got_b[0] += int(f.get("size") or 0)
+                            tls_insecure[0] += 1
+                        pct, msg = _prog_msg()
+                        self._emit(Step.FILES, pct, msg)
+                        return
+                    except Exception as e:
+                        last_err = e
+                        try:
+                            os.remove(dest)
+                        except Exception:
+                            pass
+                        continue
             with lock:
                 errors.append(f"{f['path']}: {last_err}")
 
@@ -951,6 +997,9 @@ class Pipeline:
             self.log(f"[speed] 下载结束：并发峰值 {st['peak']}，"
                      f"当前 {st['limit']}，调档 {st['tunes']} 次")
 
+        if tls_insecure[0]:
+            self.log("[files] 有 %d 个文件因本机 HTTPS 被拦截，按 sha1 校验下载"
+                     % tls_insecure[0])
         if errors:
             raise PipelineError(
                 f"{len(errors)} 个文件下载失败，可以点重试继续（已下载的不会重下）\n"

@@ -10,7 +10,7 @@ Minecraft 的 assets 由一份索引(assetIndex)描述，包含 3900+ 个对象�
 国内走 BMCLAPI 镜像（实测 ~9MB/s），并发下载 + 已存在则跳过。
 """
 
-import json, os, sys, hashlib, urllib.request, concurrent.futures, time
+import json, os, sys, hashlib, ssl, urllib.request, concurrent.futures, time
 try:
     import wincompat
 except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
@@ -20,25 +20,60 @@ BMCLAPI = "https://bmclapi2.bangbang93.com"
 UA = "cogcraft-launcher/1.0"
 CTX = None
 
+# vanilla version json 的内容哈希：本机 HTTPS 被拦截（证书校验失败）时，只有知道
+# 期望哈希才敢跳过证书校验下载再用 sha1 核对内容（同 pipeline 里的 installer_sha1）。
+# 换 MC 版本要在这里补一行（sha1/size 按真实文件算，别手抄）。
+VERSION_JSON_SHA1 = {"1.21.1": "46a0d7e24a0c94496e0390bbe6e6c416d1ee16be"}
+VERSION_JSON_SIZE = {"1.21.1": 38472}
 
-def _get(url, timeout=30, retries=3):
+
+def _is_cert_err(e) -> bool:
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return True
+    s = str(e)
+    return "CERTIFICATE_VERIFY_FAILED" in s or "certificate verify failed" in s
+
+
+def _get(url, timeout=30, retries=3, insecure=False):
     """取远程内容。实现收敛在 net.py（IPv4 优先 + 退避重试 + 连接复用）。
 
     3913 个资源对象每个只有几十~几百 KB，如果每次都新建 TLS 连接，
     光握手就占掉大半时间；走 pooled 版本复用 keep-alive 连接。
     """
     import net
-    return net.get_bytes_pooled(url, timeout=timeout, retries=retries)
+    return net.get_bytes_pooled(url, timeout=timeout, retries=retries,
+                                insecure=insecure)
 
 
-def ensure_asset_index(mc_version, game_dir, version_json=None):
+def _get_verified(url, sha1=None, size=None, timeout=30, retries=3, stat=None):
+    """先按正常证书校验拿；证书被本机软件拦了且知道 sha1 时，跳过证书校验下载，
+    再用 sha1（和大小）核对内容 —— 内容对得上就不怕中间人。没哈希不降级。"""
+    try:
+        data = _get(url, timeout=timeout, retries=retries)
+    except Exception as e:
+        if not (sha1 and _is_cert_err(e)):
+            raise
+        data = _get(url, timeout=timeout, retries=retries, insecure=True)
+        if stat is not None:
+            stat["insecure"] = stat.get("insecure", 0) + 1
+    if sha1 and hashlib.sha1(data).hexdigest() != sha1.lower():
+        raise IOError(f"内容 sha1 不符：{url}")
+    if size is not None and len(data) != int(size):
+        raise IOError(f"大小不符：期望 {size} 实得 {len(data)}（{url}）")
+    return data
+
+
+def ensure_asset_index(mc_version, game_dir, version_json=None, stat=None):
     """获取并写入 assets/indexes/<id>.json。
 
     返回 (index_id, 完整索引 dict) —— 注意返回的是**整个索引**，
     对象字典在 index["objects"] 里，别直接拿返回值当对象字典用。
     """
     idx_url = f"{BMCLAPI}/version/{mc_version}/json"
-    vj = json.loads(_get(idx_url))
+    vj = json.loads(_get_verified(idx_url,
+                                  sha1=VERSION_JSON_SHA1.get(mc_version),
+                                  size=VERSION_JSON_SIZE.get(mc_version),
+                                  stat=stat))
     ai = vj["assetIndex"]
     idx_id = ai["id"]
 
@@ -50,7 +85,8 @@ def ensure_asset_index(mc_version, game_dir, version_json=None):
         # BMCLAPI 的 asset index 路径
         for url in (f"{BMCLAPI}/assets/indexes/{idx_id}.json", ai["url"]):
             try:
-                data = _get(url)
+                data = _get_verified(url, sha1=ai.get("sha1"), size=ai.get("size"),
+                                     stat=stat)
                 json.loads(data)          # 校验
                 with open(idx_path, "wb") as f:
                     f.write(data)
@@ -81,7 +117,9 @@ def download_objects(objects, game_dir, workers=32, progress=None):
     def work(item):
         h, size, dst = item
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        data = _get(f"{BMCLAPI}/assets/{h[:2]}/{h}", timeout=60)
+        # 对象文件名就是内容 sha1：本机 HTTPS 被拦时跳过证书校验下载、拿 sha1 核对
+        data = _get_verified(f"{BMCLAPI}/assets/{h[:2]}/{h}", sha1=h, size=size,
+                             timeout=60, stat=done)
         if len(data) != size:
             raise IOError(f"{h} 大小不符: 期望 {size} 实得 {len(data)}")
         tmp = dst + ".part"
@@ -105,7 +143,8 @@ def download_objects(objects, game_dir, workers=32, progress=None):
             except Exception as e:
                 errs.append(str(e))
     return {"downloaded": done["n"], "total": len(tasks),
-            "bytes": done["bytes"], "errors": errs[:5], "error_count": len(errs)}
+            "bytes": done["bytes"], "errors": errs[:5], "error_count": len(errs),
+            "insecure": done.get("insecure", 0)}
 
 
 if __name__ == "__main__":

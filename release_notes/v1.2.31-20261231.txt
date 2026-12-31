@@ -1,0 +1,3 @@
+· 修复从浏览器下载 zip 解压后直接打开就报「Unhandled exception in script / Failed to resolve Python.Runtime.Loader.Initialize」起不来的问题：Windows 会把「来自 Internet」的标记带给解压出来的每个文件，.NET 拒绝加载带标记的组件；现在启动时自动清掉这些标记，不用再手动右键「解除锁定」
+· 启动前体检补上 .NET Framework 4.7.2+ 检查，以及界面组件（pythonnet）实际加载自检：缺什么、被什么拦了都用中文弹框说清楚再退出，不再甩一屏英文报错
+· 界面启动失败时也改成中文提示（含处理办法），不再弹 PyInstaller 的 traceback 框

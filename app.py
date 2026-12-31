@@ -48,7 +48,7 @@ import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.30"
+VERSION = "1.2.31"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -2904,13 +2904,18 @@ def main():
     # 窗口起来之后如果桥接炸了，异常只会打到看不见的 stderr —— 兜住写进日志
     try:
         webview.start(debug=bool(os.environ.get("COGCRAFT_DEBUG")))
-    except Exception:
+    except Exception as _e:
         import traceback as _tb
         try:
             api._log("[boot] webview.start 抛异常：\n" + _tb.format_exc())
         except Exception:
             pass
-        raise
+        wincompat.alert("cogcraft 启动器",
+                        "启动器界面初始化失败，窗口没能打开。\n\n"
+                        f"{type(_e).__name__}: {_e}\n\n"
+                        "如果这个包是从浏览器下载的 zip 解压后直接运行的：把整个文件夹删掉，"
+                        "右键那个 zip → 属性 → 勾「解除锁定」→ 重新解压再试。")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

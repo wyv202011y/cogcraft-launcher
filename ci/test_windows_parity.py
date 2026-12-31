@@ -124,6 +124,13 @@ with tempfile.TemporaryDirectory() as d:
     check("rmtree_retry 删干净", not os.path.exists(sub))
     wincompat.rmtree_retry(sub)   # 不存在也不报错
     check("rmtree_retry 对不存在的路径静默", True)
+# 2026-12-31 26H2 报错（MOTW 标记 → pythonnet 起不来）后的新兜底：非 Windows 下都必须是安全空操作
+check("strip_motw 非 Windows 返回 0", wincompat.strip_motw() == 0)
+check("strip_motw 非 Windows 传目录也返回 0", wincompat.strip_motw("/tmp") == 0)
+check("_netfx_release 非 Windows 返回 0", wincompat._netfx_release() == 0)
+check("pythonnet_error 返回字符串不抛", isinstance(wincompat.pythonnet_error(), str))
+check("NETFX_MIN_RELEASE = 4.7.2(461808)", wincompat.NETFX_MIN_RELEASE == 461808)
+check("NETFX_DOWNLOAD_URL 指向微软", "microsoft.com" in wincompat.NETFX_DOWNLOAD_URL)
 
 
 print("== 4) Windows 版本资源生成")

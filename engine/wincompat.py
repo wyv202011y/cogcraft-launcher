@@ -29,6 +29,11 @@ _WEBVIEW2_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 # 微软给的 Evergreen Bootstrapper 短链（~1.8MB，装完不用重启）
 WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
 
+# pythonnet（pywebview 的 WinForms 宿主，import clr 时加载 Python.Runtime.dll）要求
+# .NET Framework 4.7.2+；.NET Framework 4.8 的注册表 Release 值是 528040（4.8.1 是 533320）。
+NETFX_MIN_RELEASE = 461808
+NETFX_DOWNLOAD_URL = "https://dotnet.microsoft.com/download/dotnet-framework/net48"
+
 # Windows「文件被占用」类错误码：ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION
 _LOCK_WINERR = (5, 32, 33)
 
@@ -88,10 +93,92 @@ def has_webview2() -> bool:
     return False
 
 
+def _netfx_release() -> int:
+    """本机 .NET Framework 4.x 的 Release 号（读注册表）；非 Windows / 读不到返回 0。"""
+    if not is_windows():
+        return 0
+    try:
+        import winreg
+    except Exception:
+        return 0
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full") as k:
+            v, _ = winreg.QueryValueEx(k, "Release")
+        return int(v)
+    except OSError:
+        return 0
+
+
+def strip_motw(root: str | None = None) -> int:
+    """去掉解压出来的「来自 Internet」标记（Zone.Identifier ADS），返回删掉几条。
+
+    为什么必须做（2026-12-31 实测 Win11 26H2 踩到）：
+      浏览器下载的 ZIP 带 Mark-of-the-Web，Windows 解压会把 Zone.Identifier 复制到每个文件上；
+      .NET Framework 拒绝加载带这个标记的托管程序集 → pythonnet 加载
+      `_internal\\pythonnet\\runtime\\Python.Runtime.dll` 时抛
+      `RuntimeError: Failed to resolve Python.Runtime.Loader.Initialize from ...`，
+      而这一步发生在 `webview.start()` 里（早于界面出现），玩家看到的就是
+      PyInstaller 的「Unhandled exception in script / Failed to execute script 'app'」弹窗。
+      在起窗口前自己把标记删掉（允许程序自己写自己的目录即可），玩家不用手工「解除锁定」。
+    用 ctypes 的 DeleteFileW 删 `文件名:Zone.Identifier` 这个命名流；删不掉（只读/被杀软占）就算了。
+    """
+    if not is_windows():
+        return 0
+    import ctypes
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.DeleteFileW.argtypes = [ctypes.c_wchar_p]
+        k32.DeleteFileW.restype = ctypes.c_int
+    except Exception:
+        return 0
+    roots: list[str] = []
+    if root:
+        roots.append(root)
+    elif getattr(sys, "frozen", False):
+        roots.append(os.path.dirname(os.path.abspath(sys.executable)))
+        mp = getattr(sys, "_MEIPASS", "")
+        if mp and os.path.isdir(mp):
+            roots.append(mp)
+    else:
+        return 0
+    n = 0
+    seen: set[str] = set()
+    for base in roots:
+        base = os.path.abspath(base)
+        if base in seen or not os.path.isdir(base):
+            continue
+        seen.add(base)
+        for dirpath, _dirs, files in os.walk(base):
+            for fn in files:
+                p = os.path.join(dirpath, fn)
+                try:
+                    if k32.DeleteFileW(p + ":Zone.Identifier"):
+                        n += 1
+                except Exception:
+                    pass
+    return n
+
+
+def pythonnet_error() -> str:
+    """探一下 pythonnet（import clr）能不能加载；能返回 ""，不能返回错误文本。"""
+    try:
+        import clr  # noqa: F401
+        return ""
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+
+
 def preflight() -> None:
     """起窗口之前的 Windows 体检：不通过就弹原生框说清原因并退出（非 Windows 直接跳过）。"""
     if not is_windows():
         return
+    # 0) 先扒掉下载标记：不然 .NET 不加载 pythonnet，下面的 import clr 必炸（跟系统新老无关，
+    #    只要浏览器下 zip 解压就中招）。
+    try:
+        strip_motw()
+    except Exception:
+        pass
     # 1) 系统版本：本项目最低 Windows 10 x64（JRE 21 起不再有 32 位 Windows 构建，
     #    WebView2 对 Win7/8.1 的支持也停在 109）。低于 10.0.10240 就是 Win8.1 及以下。
     try:
@@ -126,6 +213,28 @@ def preflight() -> None:
               "装一次就好（1.8MB，一分钟内，装完不用重启）：\n"
               f"{WEBVIEW2_DOWNLOAD_URL}\n\n"
               "打开上面的页面，下载「Evergreen Bootstrapper (x64)」安装，然后再打开启动器。")
+        raise SystemExit(1)
+    # 4) .NET Framework 4.7.2+：pywebview 在 Windows 用 WinForms 宿主 + pythonnet，靠它跑；
+    #    低于 4.7.2（或精简系统没装）时 import clr 会报 Failed to resolve Python.Runtime.Loader.Initialize。
+    rel = _netfx_release()
+    if rel < NETFX_MIN_RELEASE:
+        alert("cogcraft 启动器",
+              "这台电脑缺少可用的 .NET Framework（需要 4.7.2 或更高，Win10/Win11 一般自带）。\n\n"
+              "装一次 .NET Framework 4.8 就好，装完在打开启动器：\n"
+              f"{NETFX_DOWNLOAD_URL}")
+        raise SystemExit(1)
+    # 5) pythonnet 真探一次（import clr）：能进这里说明标记已扒、.NET 够新；
+    #    还失败多半是安全软件拦了 Python.Runtime.dll 或系统组件损坏 —— 用原生框说清楚，
+    #    不要等 webview.start() 里再抛（那时 PyInstaller 只会弹一屏看不懂的 traceback）。
+    err = pythonnet_error()
+    if err:
+        alert("cogcraft 启动器",
+              "启动器界面组件（pythonnet / .NET）初始化失败，窗口打不开。\n\n"
+              f"错误：{err[:300]}\n\n"
+              "常见原因与处理：\n"
+              "1) 安全软件拦截：把启动器目录（尤其 _internal\\pythonnet\\runtime\\Python.Runtime.dll）加信任后重试；\n"
+              "2) .NET Framework 损坏：把 .NET Framework 4.8 重新装一遍（控制面板 → 程序和功能 → 启用或关闭 Windows 功能 → .NET Framework 4.8 高级服务）；\n"
+              "3) 还是不行：把启动器目录整个删掉、重新解压 zip（若包是从浏览器下载的，先右键 zip → 属性 → 勾「解除锁定」再解压）。")
         raise SystemExit(1)
 
 

@@ -182,8 +182,10 @@ _IDLE_RECONNECT_SEC = 45.0
 # 但也不能干脆开 128：家用路由器 NAT 表、公益 CDN 的单 IP 配额都会翻脸，
 # 而且换一个源可能真的就是总带宽封顶（加连接只会互相挤）。
 # 所以这里不写死：每 _WINDOW 秒看一窗实测吞吐，
-#   涨 > _GAIN → 并发 +step（到 cap 停）
-#   掉 > _GAIN 或吃了 429/503 → 并发减半（到 floor 停）
+#   没吃到限流 → 并发继续 +step（到 cap 停；吞吐掉不是回退信号 ——
+#   按连接限速的源加连接只会更快，降连接=自己给自己降速）
+#   吃了 429/503（对面明确说「你太急了」）→ 并发减半（到 floor 停），
+#   并进入冷却期（之后每窗口只 +step/4 小步试探，别一加回去又吃 429）
 # 每个玩家的链路会自己爬到合适的那一档，而不是照着我们的测试机对齐。
 _GATE = threading.local()      # 每线程的嵌套深度：重定向/重试时别重复占坑
 _LIMITER = None                # 当前这轮安装的闸门（由 pipeline 装上）
@@ -200,10 +202,16 @@ def get_limiter():
 
 
 class AdaptiveLimiter:
-    """并发闸门：按实测吞吐自动加/减同时在飞的连接数。
+    """并发闸门：只按「明确的限流信号（429/503）」退让，其余时间一路加到 cap。
 
     on_tune(limit, bps, why) 每调一次档就回调一次，给 launcher.log 留痕 ——
     「为什么这次装了 12 分钟」全靠这几行才能事后解释。
+
+    早先的写法是「吞吐掉超过 gain 就减半」。那是把家宽那种总带宽封顶的假设
+    套到按连接限速的 CDN 上：modrinth 这类源单连接 36~60 KB/s，连接越多总
+    速度越高，降连接等于自己降速；吞吐掉往往只是对手方抖了一下或者慢节点，
+    不是「你开太多了」。所以现在：吞吐掉 → 不动（照常继续加）；只有吃到
+    429/503 才减半，减半后进冷却期，小步（+step/4）试探着加回去。
     """
 
     def __init__(self, start: int = 8, cap: int = 16, floor: int = 4,
@@ -225,6 +233,7 @@ class AdaptiveLimiter:
         self._tuner = None
         self._tuned = 0
         self._since_up = 0      # 距上次加并发过了几个窗口
+        self._cool_until = 0.0  # 冷却期截止时间（刚被 429 打过，之后只小步试探）
 
     # ── 闸门 ──
     def acquire(self, timeout: float | None = None) -> bool:
@@ -268,30 +277,25 @@ class AdaptiveLimiter:
                 b, self._bytes = self._bytes, 0
                 active = self.active
             bps = b / self.window
-            prev, self._last_bps = self._last_bps, bps
-            if prev <= 0:          # 第一窗只当基线，没有可比对象
+            self._last_bps = bps
+            if self.limit >= self.cap:
                 continue
             if b <= 0 and active == 0:      # 没活干就不调档，别让 limit 空涨到 cap
                 continue
-            ratio = bps / prev
-            # AIMD，但要治一个死结：**并发被限住时吞吐是平的** ——
-            # 只按「涨了才加」永远加不上去，因为不试着加就根本看不到涨。
-            # 所以两条路都通向「加」：本窗没退步就加；连着两窗浮动没退步也加。
-            # 加了之后吞吐真掉下来（< 1-gain）才减半 —— 那就是这个源的带宽上限。
-            self._since_up += 1
-            new, why = self.limit, ""
-            if self.limit < self.cap and (ratio >= 1 - self.gain or self._since_up >= 2):
-                new, why = min(self.cap, self.limit + self.step), "加速"
-            elif ratio < 1 - self.gain and self.limit > self.floor:
-                new, why = max(self.floor, self.limit // 2), "回退"
+            # 吞吐降了不是「开太多」的证据（按连接限速的源加连接只会更快），
+            # 所以这里不加也不减，只看有没有吃到 429/503 —— 那是 backoff() 的事。
+            # 冷却期里小步试探，免得减半之后立刻又加满、再撞 429 来回抖。
+            cool = time.time() < self._cool_until
+            inc = max(1, self.step // 4) if cool else self.step
+            new = min(self.cap, self.limit + inc)
             if new != self.limit:
-                self._since_up = 0 if new > self.limit else self._since_up
-                self._set_limit(new, bps, why)
+                self._set_limit(new, bps, "试探加速" if cool else "加速")
 
     def backoff(self, why: str = "被限流") -> None:
-        """吃到 429/503：立刻砍半，不等下一个窗口。"""
+        """吃到 429/503：立刻砍半，不等下一个窗口，并进入冷却期。"""
         with self._cv:
             cur = self.limit
+        self._cool_until = time.time() + max(10.0, self.window * 5)
         if cur > self.floor:
             self._set_limit(max(self.floor, cur // 2), self._last_bps, why)
 

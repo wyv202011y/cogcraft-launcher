@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections import deque
 from urllib.parse import urlsplit
 
 import net as net_mod  # noqa: E402  # 自家站的国内直连候选（site_mirrors）在这里拼
@@ -80,8 +81,9 @@ class PipelineError(Exception):
 # 哪个快完全取决于玩家所在网络，写死顺序必然有人吃慢的那一头。
 _PROBE_BYTES = 256 * 1024     # 每个源采 256 KB 就够判断量级
 _PROBE_MAX_SEC = 5.0          # 单个源最多等 5 秒，避免测速本身变成等待
-_SPLIT_MIN = 2 << 20          # 小于 2MB 不拆块：握手开销大于收益
-_SPLIT_CONN_BUDGET = 32       # 分块总连接预算（实测本机 64 并发仍线性涨，闸门会自己回退）
+_SPLIT_MIN = 1 << 20          # 小于 1MB 不拆块：握手开销大于收益
+_SPLIT_MAX_PARTS = 16         # 单个文件最多拆几块
+_SPLIT_CONN_BUDGET = 32       # 分块总连接预算：按「还剩几个文件」摊（见 split_parts_for）
 # 自适应并发：起点给窄一点的 16（链路差的玩家不至于一上来就被自己打死），
 # 然后按实测吞吐自己往上爬，最多 72 条同时在飞（家用 NAT 还能接受）。
 # 见 net.AdaptiveLimiter —— 单连接被限速的 CDN（modrinth 等）会一路爬到 cap，
@@ -111,6 +113,48 @@ def _fmt_eta(sec: float) -> str:
     if sec < 3600:
         return f"{int(sec // 60)} 分"
     return f"{sec / 3600:.1f} 小时"
+
+
+class _RateWindow:
+    """近 N 秒的瞬时速率。
+
+    以前进度里的速度是「本步开始到现在的平均」（已下字节 ÷ 总耗时）：前面
+    磨了 356MB，平均值就压在那儿，尾段再快也拉不上去；反过来尾段掉速也看不
+    出来（ETA 跟着全步平均算）。用 3 秒滑动窗口，显示才和眼睛看到的一致。
+    调用方（ticker）每秒喂一次累计字节即可，点不够（刚起步）时返回 0，
+    由调用方回落到平均值。
+    """
+
+    def __init__(self, span: float = 3.0):
+        self.span = span
+        self._pts: deque = deque()
+        self._lk = threading.Lock()      # _prog_msg 会被多个下载线程同时调
+
+    def rate(self, total: float) -> float:
+        with self._lk:
+            now = time.time()
+            self._pts.append((now, total))
+            while len(self._pts) >= 2 and now - self._pts[0][0] > self.span:
+                self._pts.popleft()
+            t0, v0 = self._pts[0]
+            dt = now - t0
+            if dt < 0.25:
+                return 0.0
+            return max(0.0, (total - v0) / dt)
+
+
+def split_parts_for(remaining: int, budget: int = _SPLIT_CONN_BUDGET,
+                    max_parts: int = _SPLIT_MAX_PARTS) -> int:
+    """这个文件拆几块：按「此刻还剩几个文件没下完」摊连接预算 —— 越到尾巴拆得越狠。
+
+    文件多的时候文件级并发本身就吃满（几十上百个文件同时在飞），再拆只会把
+    连接数推到几百条；剩得越少越要拆，否则最后 1~2 个 60MB 的包只能各占一条
+    连接，速度跌回单连接那点（cdn.modrinth 实测 36~60 KB/s）。拆出来的连接
+    同样要过 AdaptiveLimiter 闸门，不会真的越过 cap —— 所以这里可以大方地拆。
+    典型：剩 ≥32 个 → 1 块；剩 8 个 → 4 块；剩 2 个 → 16 块。
+    """
+    rem = max(1, int(remaining))
+    return max(1, min(int(max_parts), int(budget) // rem))
 
 
 def _host_of(url: str) -> str:
@@ -633,18 +677,16 @@ class Pipeline:
         lib_stop = threading.Event()
 
         def _lib_ticker():
-            prev_t, prev_b = time.time(), 0
+            meter = _RateWindow(3.0)
             while not lib_stop.wait(1.0):
                 total = lib_stats.get("total") or 0
                 got = lib_stats.get("done") or 0
                 nb = int(lib_stats.get("bytes") or 0)
-                now = time.time()
-                spd = (nb - prev_b) / max(0.2, now - prev_t)
-                prev_t, prev_b = now, nb
+                spd = meter.rate(nb)
                 pct = (got / total) if total else 0.0
                 self._emit(Step.LIBRARIES, 0.3 + pct * 0.55,
                            f"{got}/{total} 个运行库 · {nb / 1048576:.0f} MB · "
-                           f"{spd / 1048576:.1f} MB/s")
+                           f"{_fmt_rate(spd)}")
 
         threading.Thread(target=_lib_ticker, name="libs-progress", daemon=True).start()
         try:
@@ -778,20 +820,18 @@ class Pipeline:
         stop_tick = threading.Event()
 
         def _ticker():
-            # 1 秒一跳 + 实时速度。以前是每 200 个对象才回调一次（3400 = 17×200），
-            # 中间界面一动不动，玩家看到的就是「卡在 3400」。
-            prev_t, prev_b = time.time(), 0
+            # 1 秒一跳 + 近 3 秒的瞬时速度。以前是每 200 个对象才回调一次（3400 = 17×200），
+            # 中间界面一动不动，玩家看到的就是「卡在 3400」；1 秒差值又太毛躁，用 3 秒窗。
+            meter = _RateWindow(3.0)
             while not stop_tick.wait(1.0):
                 total = stats.get("total") or 0
                 done = stats.get("done") or 0
                 nb = int(stats.get("bytes") or 0)
-                now = time.time()
-                spd = (nb - prev_b) / max(0.2, now - prev_t)
-                prev_t, prev_b = now, nb
+                spd = meter.rate(nb)
                 pct = (done / total) if total else 0.0
                 self._emit(Step.ASSETS, 0.05 + pct * 0.95,
                            f"{done}/{total} 个 · {nb / 1048576:.0f} MB · "
-                           f"{spd / 1048576:.1f} MB/s")
+                           f"{_fmt_rate(spd)}")
 
         threading.Thread(target=_ticker, name="assets-progress", daemon=True).start()
         try:
@@ -875,12 +915,16 @@ class Pipeline:
             with lock:
                 rx_b[0] += n
 
+        meter = _RateWindow(3.0)
+
         def _prog_msg() -> tuple:
             with lock:
                 dn, gb, rb = done_n[0], got_b[0], rx_b[0]
             el = max(0.5, time.time() - t_start[0])
             seen = max(gb, rb)
-            rate = seen / el
+            avg = seen / el
+            inst = meter.rate(seen)
+            rate = inst if inst > 0 else avg     # 刚起步窗口还没建起来才用平均
             left = max(0, nbytes - seen)
             eta = (left / rate) if rate > 0 else 0
             return (0.03 + dn / total * 0.97,
@@ -952,12 +996,16 @@ class Pipeline:
         _net.set_limiter(lim)
         lim.start()
 
-        # 单文件拆几块：按总连接预算摊。文件多的时候文件级并发本身就吃满了
-        # （354 个文件 × 32 并发），再拆只会把连接数推到几百条；
-        # 文件少的时候（增量更新）才需要靠拆块把单个文件的连接堆起来。
-        big_n = sum(1 for f in plan["download"]
-                    if int(f.get("size") or 0) >= _SPLIT_MIN)
-        split_parts = max(1, min(16, _SPLIT_CONN_BUDGET // big_n)) if big_n else 1
+        # 单文件拆几块：按「此刻还剩几个文件」现算（split_parts_for）。
+        # 以前是开工时按大文件总数一次性摊死：尾段只剩 1~2 个 60MB 的包时，
+        # 每个也只分到当初算好的那几块，吞吐跌回单连接 ——
+        # 这正是截图里「110/117 · 202 KB/s · 剩 30 秒」那一幕。
+        def _parts_for(fsize: int) -> int:
+            with lock:
+                rem = max(1, total - done_n[0])
+            if fsize < _SPLIT_MIN:
+                return 1
+            return split_parts_for(rem)
 
         def one(f):
             self._check_cancel()
@@ -982,13 +1030,13 @@ class Pipeline:
 
             def fetch_one(u):
                 """按需用 Range 分块；分块出问题立刻回退单线程，别卡死整个包。"""
-                parts = split_parts
+                parts = _parts_for(fsize)
                 if parts > 1 and "cogcraft.top" in u:
                     # 自家站 nginx 有 limit_conn perip 8，分块数必须压在它下面，
                     # 否则一口气 16 条连接直接 429。当前清单里自家站最大文件只有
-                    # 1.1MB（够不到 4MB 阈值），但哪天自托管大 mod 就会出现，先挡住。
+                    # 1.1MB（够不到拆块阈值），但哪天自托管大 mod 就会出现，先挡住。
                     parts = min(parts, 5)
-                if parts > 1 and fsize >= _SPLIT_MIN:
+                if parts > 1:
                     import net
                     if net.supports_ranges(u):
                         try:

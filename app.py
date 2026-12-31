@@ -48,7 +48,7 @@ import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.36"
+VERSION = "1.2.37"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -410,6 +410,25 @@ def _win_clipboard_set(text: str) -> bool:
 
 
 class Api:
+    def __dir__(self):
+        """桥注入时 pywebview 会对整个 Api 做 dir() → 逐个 getattr → 递归展开
+        （webview/util.py::get_functions）。不拦的话 self.win / settings / pipeline 这些
+        数据属性也会被翻一遍：Windows 上会一路走进 WinForms 窗体和 WebView2 的 .NET
+        对象（webview2-sdk），在非 UI 线程读它们的属性先抛一串 InvalidCastException，
+        再撞上要跨线程回 UI 线程的 getter 就把整个进程冻死 —— 玩家反馈的「二次启动卡死」
+        就是日志停在 win.native.ActiveControl.DefaultBackgroundColor 那一串、后面一条都没有。
+        桥只需要公开方法，别的都不报。"""
+        out = []
+        for n in object.__dir__(self):
+            if n.startswith("_"):
+                continue
+            try:
+                if callable(getattr(self, n)):
+                    out.append(n)
+            except Exception:
+                continue
+        return sorted(out)
+
     def __init__(self):
         self.win = None
         self.settings = load_settings()
@@ -615,6 +634,7 @@ class Api:
         self._boot_thread = self._run_bg(self._boot_worker)
 
     def _boot_worker(self) -> None:
+        t0 = time.monotonic()
         try:
             try:
                 self.hw = self._detect_hardware_cached(self._boot_java)
@@ -644,7 +664,9 @@ class Api:
             self._booted = True
             # 推一版完整 state（这批数据才是界面真正要的：硬件 / 变体 / 待下载量）
             try:
-                self.emit("state", self.state())
+                st = self.state()
+                self._log("[boot] 后台初始化完成（%0.1fs）" % (time.monotonic() - t0))
+                self.emit("state", st)
             except Exception as e:
                 self._log(f"[boot] 推送完整 state 失败（界面会自己轮询回来）：{e}")
 
@@ -3036,6 +3058,12 @@ def main():
         js_api=api,
     )
     api.win = win
+    # 第二道闸（第一道是 Api.__dir__）：万一以后有人把 Window 挂到别的属性上，也别让
+    # pywebview 的 get_functions 递归进 .NET 对象（win.native → 窗体 → WebView2）。
+    try:
+        win._serializable = False
+    except Exception:
+        pass
     try:
         win.events.closing += api._on_closing
     except Exception as e:

@@ -1,0 +1,2 @@
+· 修「二次启动卡死」：pywebview 注入桥时会把 Api 对象整个 dir() 递归展开，走进 Windows 的 WinForms 窗体 / WebView2 .NET 对象，非 UI 线程读属性直接抛错、撞上要回 UI 线程的 getter 会把整个进程冻住（日志就停在 win.native.ActiveControl... 那一串，后面一条没有）。现在 Api 只暴露公开方法，窗口对象也标了不可遍历
+· 后台初始化跑完写一行 [boot] 后台初始化完成（N.Ns），再慢一眼能看出卡在哪一步

@@ -154,6 +154,50 @@ def write_win_version_file(path: str, ver: str) -> None:
     print(f"+ Windows 版本资源: {ver} → {path}", flush=True)
 
 
+def overlay_webview2_sdk() -> None:
+    """把仓库 vendor/webview2-sdk 里的 WebView2 .NET SDK 覆盖进 pip 装的 pywebview。
+
+    为什么要覆盖：pywebview 6.2.1 自带的 SDK 是 1.0.3856.49（配套 Runtime 146），
+    而玩家机的系统 Runtime 已是 159/160。上游自己在 12-14 / 12-30 两次升了这几个 DLL
+    （1.0.4402.50 → 1.0.4443.33）却没发新版，pip 装到的最新正式版永远带着老 SDK。
+    覆盖只换 DLL 字节，pywebview 的 Python 代码一行不改。
+    """
+    src = os.path.join(ROOT, "vendor", "webview2-sdk")
+    assert os.path.isdir(src), "缺少 vendor/webview2-sdk"
+    import importlib.util
+    spec = importlib.util.find_spec("webview")
+    assert spec and spec.submodule_search_locations, "没装 pywebview"
+    pkg = list(spec.submodule_search_locations)[0]
+    n = 0
+    for dirpath, _dirs, files in os.walk(src):
+        for f in files:
+            if not f.lower().endswith(".dll"):
+                continue
+            sp = os.path.join(dirpath, f)
+            rel = os.path.relpath(sp, src)
+            dst = os.path.join(pkg, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(sp, dst)
+            n += 1
+            print(f"+ WebView2 SDK 覆盖: {rel} ({os.path.getsize(dst)} B)", flush=True)
+    assert n >= 3, f"vendor/webview2-sdk 里 DLL 太少（{n} 个）"
+    print(f"+ WebView2 SDK 已覆盖 {n} 个 DLL → {pkg}", flush=True)
+
+
+def verify_webview2_sdk_in_dist() -> None:
+    """打完包确认进包的是 vendor 那份 SDK（不是 pywebview 自带的老 DLL）。"""
+    exp = os.path.getsize(os.path.join(
+        ROOT, "vendor", "webview2-sdk", "lib", "Microsoft.Web.WebView2.Core.dll"))
+    hits = []
+    for dp, _dn, fn in os.walk(os.path.join(ROOT, "dist", "cogcraft")):
+        if "Microsoft.Web.WebView2.Core.dll" in fn:
+            hits.append(os.path.join(dp, "Microsoft.Web.WebView2.Core.dll"))
+    assert hits, "包里没找到 WebView2 Core.dll"
+    got = os.path.getsize(hits[0])
+    assert got == exp, f"包内 WebView2 SDK 不对：Core.dll {got} B，vendor 那份是 {exp} B（1.0.4443.33）"
+    print(f"+ 包内 WebView2 SDK: {hits[0]} {got} B（1.0.4443.33，与 vendor 一致）", flush=True)
+
+
 def main() -> None:
     arch = sys.argv[1] if len(sys.argv) > 1 else ("arm64" if pf.machine() in ("arm64", "aarch64") else "x64")
     sysname = {"darwin": "mac", "win32": "windows", "linux": "linux"}.get(sys.platform, sys.platform)
@@ -165,6 +209,9 @@ def main() -> None:
     run([sys.executable, "-m", "pip", "install", "--upgrade", "pip",
          "pywebview", "pyinstaller", "certifi"])
     run([sys.executable, os.path.join("ci", "prepare_jre.py"), jre_platform, jre_arch])
+    # Windows：把自带的 WebView2 .NET SDK（1.0.4443.33）覆盖进 pip 装的 pywebview（它自带的是 1.0.3856.49）
+    if sys.platform == "win32":
+        overlay_webview2_sdk()
 
     args = [
         # 用 -m 而不是裸 pyinstaller：Windows 上 Scripts 目录未必在 PATH 里
@@ -189,8 +236,6 @@ def main() -> None:
                  # 改资源位置的兜底目录框用 tkinter（函数内 import，静态扫不到）
                  "--hidden-import", "tkinter",
                  "--hidden-import", "tkinter.filedialog",
-                 # 首次启动装配固定版本 WebView2 时用 tkinter.ttk.Progressbar 画进度条（app._prepare_webview2）
-                 "--hidden-import", "tkinter.ttk",
                  "--collect-all", "webview",
                  # 别用 UPX：压过的 exe 是杀软误报大户，还拖慢首次启动
                  "--noupx"]
@@ -229,6 +274,10 @@ def main() -> None:
 
     args.append("app.py")
     run(args)
+
+    # Windows：确认进包的是 vendor 那份 WebView2 SDK（1.0.4443.33），不是 pywebview 自带的老 DLL
+    if sys.platform == "win32":
+        verify_webview2_sdk_in_dist()
 
     # 校验图标真的进了包（不然等于没设）
     if sys.platform == "darwin" and icon:

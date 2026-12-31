@@ -172,8 +172,8 @@ def pythonnet_error() -> str:
 def preflight(require_system_webview: bool = True) -> None:
     """起窗口之前的 Windows 体检：不通过就弹原生框说清原因并退出（非 Windows 直接跳过）。
 
-    require_system_webview=False：启动器自带固定版本 WebView2 运行时（见 wv2rt.py），
-    不查系统里装没装 —— 系统那个不再用了。
+    require_system_webview=False：跳过「系统里有没有 WebView2」这一项（只有自带固定版本
+    运行时的构建才传 False；1.2.34 起回到系统 WebView2，用默认的 True）。
     """
     if not is_windows():
         return
@@ -211,7 +211,7 @@ def preflight(require_system_webview: bool = True) -> None:
         pass
     # 3) WebView2 Runtime：界面（pywebview / WebView2）全靠它。缺了就装一次；
     #    不查的话 pywebview 起窗口直接抛异常，界面上什么都不会出现。
-    #    默认必须；启动器自带固定版本运行时（wv2rt）时传 False 跳过 —— 系统那个一律不用。
+    #    默认必须（1.2.34 起回到系统 WebView2）；只有自带固定版本运行时的构建才传 False 跳过。
     if require_system_webview and not has_webview2():
         alert("cogcraft 启动器",
               "这台电脑缺少「Microsoft Edge WebView2 运行时」，启动器界面要用它。\n\n"

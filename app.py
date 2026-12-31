@@ -44,12 +44,11 @@ import bundle as bundle_mod  # noqa: E402  # 资源包：导出/导入（QQ 群�
 import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，见该文件顶部
 import singleinstance as singleinstance_mod  # noqa: E402  # 单实例锁：Windows 双开会抢 WebView2 用户目录
 import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/系统版本）、弹框、文件占用重试
-import wv2rt  # noqa: E402  # Windows 固定版本 WebView2 运行时（不依赖系统装的那个）
 
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.33"
+VERSION = "1.2.34"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -2818,100 +2817,68 @@ class Api:
 
 # ────────────────────────── 入口 ──────────────────────────
 
-def _prepare_webview2(api) -> str:
-    """Windows：就位固定版本 WebView2 运行时（首次启动要下 ~265MB，带 tkinter 进度窗）。
+# ── loaded 事件看门狗（Windows）────────────────────────────────────────────
+# WebView2 的 NavigationCompleted 偶尔不回 Python（pywebview #1962，Runtime 159 上报）：
+# loaded 事件永远不 set → 窗口空白，evaluate_js 等 20 秒抛 Main window failed to start。
+# 兜底：等 _WD_GRACE_SEC 秒 loaded 没来就自己调 inject_pywebview 补注入
+# （它自己会 set before_load，绕开等 NavigationCompleted 那一跳），没成再补。
+_WD_GRACE_SEC = 4.0
+_WD_INJECT_WAIT_SEC = 8.0
+_WD_INJECT_TRIES = 2
+_WD_STEP_SEC = 0.25
 
-    返回运行时目录（要 webview.settings['WEBVIEW2_RUNTIME_PATH'] 指过去）；失败抛异常。
-    为什么要自己带：系统那个由微软滚版本（159.x 撞过 loaded 事件不回传）+ 老机可能没装。
-    进度窗用 tkinter（原生，不依赖 WebView2 本身 —— 正是它没就位才走这一步）。
-    """
-    base = appdata_dir()
-    d = wv2rt.installed_dir(base)
-    if wv2rt.is_installed(d):
-        api._log(f"[wv2] 使用固定版本运行时 {wv2rt.WV2_VERSION}：{d}")
-        return d
 
-    api._log(f"[wv2] 首次装配固定版本运行时 {wv2rt.WV2_VERSION}（{wv2rt.WV2_ZIP_SIZE // 1048576} MB，3 片）…")
-    state = {"pct": 0.0}
+def _watch_loaded(win, api, inject=None) -> bool:
+    """loaded 最终有没有到（只写日志 + 兜底补注入，不抛异常）。inject 参数给测试用。"""
+    ev = win.events
 
-    def prog(frac: float) -> None:
-        state["pct"] = frac
+    def _wait(sec: float) -> bool:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < sec:
+            if ev.loaded.is_set():
+                return True
+            time.sleep(_WD_STEP_SEC)
+        return ev.loaded.is_set()
 
-    root = None
-    bar = None
     try:
-        import tkinter as tk
-        from tkinter import ttk
-        root = tk.Tk()
-        root.title("cogcraft")
-        try:
-            root.attributes("-topmost", True)
-        except Exception:
-            pass
-        root.geometry("440x120")
-        root.resizable(False, False)
-        tk.Label(
-            root,
-            text=f"首次启动：正在准备界面组件（WebView2 {wv2rt.WV2_VERSION}，约 {wv2rt.WV2_ZIP_SIZE // 1048576} MB）",
-            font=("Microsoft YaHei", 10),
-        ).pack(pady=(18, 8))
-        bar = ttk.Progressbar(root, length=380, mode="determinate", maximum=100)
-        bar.pack(pady=4)
-        tk.Label(root, text="只需这一次，装好以后启动就快了", fg="#666").pack()
-        # 别让玩家手滑点 X 把下载掐了（关不掉这个进度窗；下完自动消失）
-        try:
-            root.protocol("WM_DELETE_WINDOW", lambda: None)
-        except Exception:
-            pass
-        root.update()
-    except Exception as e:
-        api._log(f"[wv2] 进度窗不可用（继续静默下载）：{e}")
-        root, bar = None, None
-
-    result: dict = {}
-
-    def worker():
-        try:
-            result["dir"] = wv2rt.ensure(base, log=api._log, progress=prog)
-        except Exception as e:
-            result["err"] = e
-            api._log(f"[wv2] 装配失败：{type(e).__name__}: {e}")
-
-    th = threading.Thread(target=worker, daemon=True)
-    th.start()
-    if root is not None:
-        def tick():
+        if _wait(_WD_GRACE_SEC):
+            return True
+        if ev.before_load.is_set():
+            api._log(f"[boot] loaded {_WD_GRACE_SEC:g} 秒没到（注入已开始，等它走完）")
+            if _wait(_WD_INJECT_WAIT_SEC):
+                return True
+            api._log("[boot] 注入已开始但 loaded 一直没来：界面引擎没响应")
+            return False
+        if inject is None:
+            from webview.util import inject_pywebview as inject
+        for n in range(1, _WD_INJECT_TRIES + 1):
+            api._log(
+                f"[boot] 窗口 {_WD_GRACE_SEC:g} 秒没触发 loaded：NavigationCompleted 没回传，"
+                f"主动补注入（第 {n} 次）"
+            )
             try:
-                bar["value"] = state["pct"] * 100
-                if th.is_alive():
-                    root.after(200, tick)
-                else:
-                    root.after(120, root.destroy)
-            except Exception:
-                pass
-        root.after(200, tick)
+                inject("edgechromium", win)
+            except Exception as e:
+                api._log(f"[boot] 补注入调用失败（忽略）：{e}")
+            if _wait(_WD_INJECT_WAIT_SEC):
+                api._log("[boot] 主动补注入成功，界面已就绪")
+                return True
+        api._log("[boot] 主动补注入后 loaded 仍没来：WebView2 页面没响应")
+        return False
+    except Exception as e:
         try:
-            root.mainloop()
+            api._log(f"[boot] loaded 看门狗异常（忽略）：{e}")
         except Exception:
             pass
-    else:
-        while th.is_alive():
-            time.sleep(0.3)
-    th.join(timeout=10)
-    if result.get("err"):
-        raise result["err"]
-    d = result.get("dir") or ""
-    if not wv2rt.is_installed(d):
-        raise RuntimeError("界面组件装配后仍不可用")
-    return d
+        return False
 
 
 def main():
     # Windows 体检（系统版本 / 64 位 / .NET / pythonnet）必须在读配置、起窗口之前：
     # 不通过时 pywebview 起窗口会直接抛异常，窗口都没有玩家就看不到任何提示 ——
     # 那表现就是「双击之后什么都没发生」。这里改成原生 MessageBox 说清楚原因再退出。
-    # 系统 WebView2 不再检查：启动器自带固定版本运行时（见 _prepare_webview2 / wv2rt.py）。
-    wincompat.preflight(require_system_webview=False)
+    # 1.2.34 起回到系统 WebView2（不再随包带固定版本运行时）：缺了要在体检里提示去装。
+    wincompat.preflight()
 
     try:
         import webview
@@ -2994,24 +2961,6 @@ def main():
     # 然后挂着定时重查：线上发了新东西，用户不重启客户端也能看到提示
     api.start_update_watch()
 
-    # Windows：界面运行时用我们自己的固定版本 WebView2（系统的那个一律不用）。
-    # 首次启动要下 ~265MB（Gitee 3 片）→ 用 tkinter 进度窗顶着；之后启动直接命中缓存。
-    if sys.platform == "win32":
-        try:
-            _wv_rt = _prepare_webview2(api)
-        except Exception as _e:
-            import traceback as _tb2
-            api._log("[wv2] 准备失败：\n" + _tb2.format_exc())
-            wincompat.alert(
-                "cogcraft 启动器",
-                "启动器界面组件（WebView2 运行时）没能准备好，窗口打不开。\n\n"
-                f"{type(_e).__name__}: {str(_e)[:300]}\n\n"
-                "多半是网络问题：确认网络正常后再打开启动器（没下完的会接着下）。",
-            )
-            raise SystemExit(1)
-        webview.settings["WEBVIEW2_RUNTIME_PATH"] = _wv_rt
-        api._log(f"[wv2] 已指定固定版本 WebView2 运行时目录：{_wv_rt}")
-
     ui = os.path.join(_HERE, "ui", "index.html")
     win = webview.create_window(
         "cogcraft", f"file://{ui}",
@@ -3048,37 +2997,9 @@ def main():
     except Exception as _e:
         api._log(f"[boot] 挂 pywebview 日志失败（忽略）：{_e}")
 
-    # 看门狗：WebView2 的 NavigationCompleted 偶尔不回 Python（pywebview #1962，Runtime 159
-    # 上报的）：loaded 事件永远不 set → 窗口空白、evaluate_js 等 20 秒抛 Main window
-    # failed to start。等 12 秒没来就自己补一次注入，不等 NavigationCompleted 钩子。
-    def _loaded_watchdog():
-        try:
-            ev = win.events
-            for _ in range(24):
-                if ev.loaded.is_set():
-                    return
-                time.sleep(0.5)
-            if ev.before_load.is_set():
-                api._log("[boot] loaded 事件 12 秒没到（before_load 已到，等它自己走完）")
-                return
-            api._log("[boot] 窗口 12 秒没触发 loaded 事件：NavigationCompleted 没回传，主动补注入")
-            if sys.platform != "win32":
-                return
-            from webview.util import inject_pywebview
-            inject_pywebview("edgechromium", win)
-            for _ in range(20):
-                if ev.loaded.is_set():
-                    api._log("[boot] 主动补注入成功，界面已就绪")
-                    return
-                time.sleep(0.5)
-            api._log("[boot] 主动补注入后 loaded 仍没来：WebView2 页面没响应")
-        except Exception as e:
-            try:
-                api._log(f"[boot] loaded 看门狗异常（忽略）：{e}")
-            except Exception:
-                pass
-
-    api._run_bg(_loaded_watchdog)
+    # 看门狗（仅 Windows）：NavigationCompleted 没回传时自己补注入，别让玩家对着白窗等 20 秒。
+    if sys.platform == "win32":
+        api._run_bg(lambda: _watch_loaded(win, api))
 
     # 窗口起来之后如果桥接炸了，异常只会打到看不见的 stderr —— 兜住写进日志
     try:

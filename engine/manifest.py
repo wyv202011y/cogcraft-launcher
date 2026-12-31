@@ -287,6 +287,13 @@ def plan_sync(variant: dict, game_dir: str, verify_hash: bool = True,
             download.append(f)
             bytes_needed += int(f.get("size") or 0)
             continue
+        if f.get("first_only"):
+            # 「仅首次同步」（options.txt 这类）：本地已经有这份文件就归玩家所有 ——
+            # 不校验 sha1、不算待下载、不覆盖（玩家在游戏里改的设置不会被冲回出厂值）。
+            # 只有本地缺文件（首次准备 / 被删）才下发；要强制刷一遍得在后台发布时
+            # 勾「强制同步」（那时清单不带 first_only，走正常对比）。
+            ready.append(f)
+            continue
         want_size = f.get("size")
         try:
             st = os.stat(dest)

@@ -46,6 +46,7 @@
 - 清单结构（顶层键）：`schema / client_id / client_name / channel / updated / notice / minecraft / modloader / server / server_test / jvm / auth / links / variants / mods_meta`。
 - `variants[]` 当前 4 个：`full`（137 模组，公开）、`simple`（119，公开）、`test-full` / `test-simple`（`access=beta`，对齐测试服版本，`file_base` 指向 `full`/`simple`）。
 - 每个文件条目 `{path, sha1, size, source, url}`：`mods/` 走 Modrinth / CurseForge CDN / FTB maven；**配置类只下发 10 条受管文件**（`options.txt`、`servers.dat`、`config/DistantHorizons.toml`、`config/iris.properties`、`config/create-client.toml`、`config/sodium-extra-options.json`、`config/fps_optimizer-common.toml` + 3 个 shaderpacks），其余配置由模组自行生成。自托管文件在 HK2 `/client/files/{variant}/`。
+- 可选标记 `"first_only": true`（**仅首次同步**，目前只有 `options.txt`）：启动器 `plan_sync()` 见到它且本地已有这份文件 → 直接算就绪，**不校验 sha1、不进待下载、不覆盖**（玩家在游戏里改的设置不会被冲回出厂值）；本地缺文件（首次准备 / 被删）照常下发。要强制刷一遍：后台发布时勾「强制同步」→ 那份清单不给它带 `first_only` → 走正常 sha1 对比覆盖一次，下次不勾自动恢复仅首次。规则在 `ci/test_first_only.py`。
 - `delete[]`：切版本/换变体时要清掉的旧文件（只含模组与旧 shaderpacks，**不含**被裁掉的配置）。
 - 启动器侧消费：`engine/manifest.py::pick_variant(mf, vid, tier)`（**必须带 tier**，否则 `access=beta` 的变体被滤掉回退 `full`，1.2.14 修过）、`plan_sync()`、`extra_mods()`；`engine/pipeline.py::Pipeline(tier=)` 六步安装（DISK→LOADER→LIBRARIES→ASSETS→FILES→DONE）。
 

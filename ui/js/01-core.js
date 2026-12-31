@@ -80,6 +80,19 @@ function bridgeDiag(extra){
   return lines.join('\n');
 }
 
+// 后台任务：后端把重活（导出整包、走路存档目录、搬资源目录…）丢线程后立刻回 {job: id}，
+// 这里轮询 job_status 直到做完再把最终结果返回 —— 所有调用点写法不变（照样 await）。
+// 为什么：Windows 上 JS→Python 桥是串行的，同步做重活会让界面和后续调用全部排队。
+async function waitJob(jid){
+  for (let i = 0; i < 36000; i++){          // 约 1 小时上限，导出整包也够
+    await new Promise(function(r){ setTimeout(r, 120); });
+    let s = null;
+    try { s = await REAL_API.job_status(jid); } catch (_) { continue; }
+    if (s && s.done) return s.result;
+  }
+  return { error: '操作超时（后台任务一直没有结果）' };
+}
+
 const api = new Proxy({}, {
   get(_t, name){
     return async function(...args){
@@ -91,7 +104,9 @@ const api = new Proxy({}, {
           throw new Error('启动器后端没就绪（' + String(name) + ' 不可用），请重启应用');
         }
       }
-      return REAL_API[name](...args);
+      const r = await REAL_API[name](...args);
+      if (r && typeof r === 'object' && r.job) return await waitJob(r.job);
+      return r;
     };
   }
 });

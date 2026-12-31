@@ -22,6 +22,10 @@ from __future__ import annotations
 
 import json
 import os
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 import time
 import zipfile
 
@@ -116,7 +120,7 @@ def export_bundle(game_dir: str, manifest: dict, variant_id: str, dest_zip: str,
                         progress(i + 1, total)
                     except Exception:
                         pass
-        os.replace(tmp, dest_zip)
+        wincompat.replace_retry(tmp, dest_zip)
     except Exception as e:
         try:
             os.remove(tmp)
@@ -208,7 +212,7 @@ def import_bundle(zip_path: str, game_dir: str, progress=None,
                         continue
                 except OSError:
                     pass
-                os.replace(tmp, dest)
+                wincompat.replace_retry(tmp, dest)
                 applied += 1
             except Exception:
                 failed.append(rel)

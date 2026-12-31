@@ -14,6 +14,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 import time
 
 MARKER = "ban.json"
@@ -90,7 +94,7 @@ def save(appdata: str, info: dict) -> dict:
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(info, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, p)
+    wincompat.replace_retry(tmp, p)
     return info
 
 

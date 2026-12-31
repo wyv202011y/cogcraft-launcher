@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 
 MARKER = "deleting.json"
 
@@ -37,7 +41,7 @@ def save(appdata: str, effective_at_ms: int, iso: str = "") -> dict:
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(info, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, p)
+    wincompat.replace_retry(tmp, p)
     return info
 
 

@@ -11,6 +11,10 @@ Minecraft 的 assets 由一份索引(assetIndex)描述，包含 3900+ 个对象�
 """
 
 import json, os, sys, hashlib, urllib.request, concurrent.futures, time
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 
 BMCLAPI = "https://bmclapi2.bangbang93.com"
 UA = "cogcraft-launcher/1.0"
@@ -83,7 +87,7 @@ def download_objects(objects, game_dir, workers=32, progress=None):
         tmp = dst + ".part"
         with open(tmp, "wb") as f:
             f.write(data)
-        os.replace(tmp, dst)
+        wincompat.replace_retry(tmp, dst)
         done["n"] += 1
         done["bytes"] += size
         if progress and done["n"] % 200 == 0:

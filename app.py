@@ -43,6 +43,7 @@ import crash as crash_mod  # noqa: E402
 import bundle as bundle_mod  # noqa: E402  # 资源包：导出/导入（QQ 群文件分发，跳过外链下载）
 import device as device_mod  # noqa: E402  # 与模组 HwidClient 同算法，见该文件顶部
 import singleinstance as singleinstance_mod  # noqa: E402  # 单实例锁：Windows 双开会抢 WebView2 用户目录
+import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/系统版本）、弹框、文件占用重试
 
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
@@ -364,6 +365,12 @@ class Api:
         self._booted = False
         self._boot_thread: threading.Thread | None = None
         self._boot_java: str | None = None
+        # 后台任务表（_start_job 用）：前端 api 代理拿到 {job: id} 后轮询 job_status 等结果。
+        # 为什么要有它：Windows 上 JS→Python 桥是串行的，同步做重活 = 整个界面排队等它。
+        self._jobs: dict = {}
+        self._jobs_lock = threading.Lock()
+        self._job_seq = 0
+        self._replan_thread: threading.Thread | None = None
         self.manifest: dict = {}
         self.manifest_error: str | None = None
         self.pipeline: pipeline_mod.Pipeline | None = None
@@ -466,6 +473,64 @@ class Api:
         t.start()
         return t
 
+    # ── 后台任务（重活不进 JS→Python 桥）＋ 主窗口线程弹框 ──
+    def _ensure_job_state(self):
+        # 测试里常用 object.__new__(Api) 造空壳对象（不走 __init__），这里兜一下
+        if not hasattr(self, "_jobs_lock"):
+            self._jobs_lock = threading.Lock()
+            self._jobs = {}
+            self._job_seq = 0
+
+    def _start_job(self, key: str, fn, *a, **kw) -> dict:
+        """把重活丢后台线程，立刻回 {job: id}；前端能直接拿结果 —— 见 01-core.js 的 waitJob。
+
+        为什么：Windows 上 JS→Python 桥是串行的，同步做重活会让界面连同后面所有
+        调用一起排队（表现就是「点了没反应」）。同一个 key 还在跑时不重复起。
+        """
+        self._ensure_job_state()
+        with self._jobs_lock:
+            for jid, j in self._jobs.items():
+                if j.get("key") == key and not j.get("done"):
+                    return {"job": jid, "pending": True}
+            self._job_seq += 1
+            jid = f"{key}:{self._job_seq}"
+            self._jobs[jid] = {"key": key, "done": False, "result": None}
+            if len(self._jobs) > 30:
+                for old in [k for k, v in self._jobs.items() if v.get("done")][:10]:
+                    self._jobs.pop(old, None)
+
+        def _work():
+            try:
+                res = fn(*a, **kw)
+            except Exception as e:      # noqa: BLE001 —— 失败要带回给界面，不能沉掉
+                self._log(f"[job] {key} 失败: {type(e).__name__}: {e}")
+                res = {"error": f"{type(e).__name__}: {e}"}
+            with self._jobs_lock:
+                self._jobs[jid] = {"key": key, "done": True, "result": res}
+
+        self._run_bg(_work)
+        return {"job": jid, "pending": True}
+
+    def job_status(self, jid: str) -> dict:
+        self._ensure_job_state()
+        with self._jobs_lock:
+            j = dict(self._jobs.get(str(jid or "")) or {})
+        if not j:
+            return {"done": True, "result": {"error": "任务不存在或已过期"}}
+        return {"done": bool(j.get("done")), "result": j.get("result")}
+
+    def _dialog(self, fn, timeout: float = 600.0):
+        """在主窗口线程上弹系统对话框，同步等结果。
+
+        WinForms 通用对话框要 STA + 消息泵，桥线程里直接 create_file_dialog 会被
+        pywebview 内部 try/except 后吞成 None（界面表现：点了没反应）。所以所有
+        create_file_dialog 都得走这里 —— macOS 没有 winforms，退化成原地直调。
+        """
+        v, e = self._run_on_window_thread(fn, timeout=timeout)
+        if e is not None:
+            raise RuntimeError(f"{type(e).__name__}: {e}")
+        return v
+
     # ── 初始化 ──
     def bootstrap(self) -> dict:
         """界面加载后第一件事：**马上**返回一版轻量 state，重活丢后台。
@@ -518,6 +583,9 @@ class Api:
                     self._run_bg(self._refresh_tier_bg)
             except Exception as e:
                 self._log(f"[boot] 认证收尾失败（不影响使用）：{e}")
+            # 设备指纹（Windows 要起 PowerShell 读物理网卡 MAC，冷机 1~3 秒）提前算好缓存，
+            # 否则第一次点登录要当场付这个钱 —— 那条路在桥上是同步的。
+            self._run_bg(self._prewarm_device)
         finally:
             self._booted = True
             # 推一版完整 state（这批数据才是界面真正要的：硬件 / 变体 / 待下载量）
@@ -529,6 +597,13 @@ class Api:
     def boot_status(self) -> dict:
         """界面轮询用：后台初始化（硬件 / 清单 / 校验）做完了没有。"""
         return {"booted": bool(self._booted)}
+
+    def _prewarm_device(self) -> None:
+        """提前把设备指纹算进 device 的模块级缓存（登录时才不会在桥上等 PowerShell）。"""
+        try:
+            device_mod.info()
+        except Exception as e:
+            self._log(f"[device] 预热失败（不影响登录）：{e}")
 
     @staticmethod
     def _hw_fingerprint() -> str:
@@ -714,6 +789,42 @@ class Api:
         except Exception:
             pass
 
+    def _replan_light_state(self) -> dict:
+        """刚换了模式/变体（资源目录换了、指纹缓存也清了）时用：把重算 sha1 丢后台。
+
+        和 bootstrap 一个套路 —— 先回一版轻 state（booting=True，界面显示「正在检查…」
+        并轮询 boot_status），后台线程算完再推完整 state；否则重算 464MB 的 sha1 会
+        直接压在 JS→Python 桥上（Windows 上就是切版本时整窗卡住）。
+        """
+        self._booted = False
+        st = self.state()
+        st["booting"] = True
+        old_thread = getattr(self, "_replan_thread", None)
+        if not (old_thread and old_thread.is_alive()):
+            def _work():
+                try:
+                    mf = self.effective_manifest() or {}
+                    if mf:
+                        family = self.variant_family() or "full"
+                        vid = self.resolve_variant_id(family, mf) or family
+                        v = manifest_mod.pick_variant(mf, vid, self.tier())
+                        plan = manifest_mod.plan_sync(v, self.game_dir(),
+                                                      cache=self._filecache)
+                        if plan.get("hashed"):
+                            manifest_mod.save_cache(self._filecache_path,
+                                                    str(mf.get("updated") or ""),
+                                                    self._filecache)
+                except Exception as e:
+                    self._log(f"[replan] 重算失败: {type(e).__name__}: {e}")
+                finally:
+                    self._booted = True
+                    try:
+                        self.emit("state", self.state())
+                    except Exception as e:
+                        self._log(f"[replan] 推送 state 失败: {e}")
+            self._replan_thread = self._run_bg(_work)
+        return st
+
     def refresh_tier(self, force: bool = False) -> str:
         """向认证服问一次档位。拉不到就保持原值，绝不阻塞任何流程。
 
@@ -790,7 +901,7 @@ class Api:
         save_settings(self.settings)
         self._clear_filecache()
         self._log(f"[mode] 切到 {m} 模式，资源目录 {self.game_dir()}")
-        return self.state()
+        return self._replan_light_state()
 
     def state(self) -> dict:
         """界面渲染需要的全部数据。"""
@@ -1377,7 +1488,13 @@ class Api:
         return total
 
     def list_resources(self) -> dict:
-        """列出 光影 / 材质包 / 本地存档 三个目录的内容（给管理面板）。"""
+        """列出 光影 / 材质包 / 本地存档 三个目录的内容（给管理面板）。
+
+        走动存档目录 + 算大小是磁盘活，丢后台任务（桥线程/界面不等它）。
+        """
+        return self._start_job("res_list", self._list_resources_now)
+
+    def _list_resources_now(self) -> dict:
         groups = []
         gd = self.game_dir()
         for key, label in self._RES_LABELS.items():
@@ -1402,7 +1519,10 @@ class Api:
         return {"ok": True, "groups": groups}
 
     def import_resource(self, kind: str) -> dict:
-        """弹文件/文件夹选择框，把选中的光影/材质包/存档加进对应目录。"""
+        """弹文件/文件夹选择框，把选中的光影/材质包/存档加进对应目录（后台任务：复制可能几百 MB）。"""
+        return self._start_job("res_import", self._import_resource_now, kind)
+
+    def _import_resource_now(self, kind: str) -> dict:
         import shutil
         key = (kind or "").strip().lower()
         if key not in self._RES_LABELS:
@@ -1417,11 +1537,12 @@ class Api:
         try:
             import webview
             if key == "saves":
-                sel = self.win.create_file_dialog(webview.FOLDER_DIALOG, allow_multiple=False)
+                sel = self._dialog(lambda: self.win.create_file_dialog(
+                    webview.FOLDER_DIALOG, allow_multiple=False))
             else:
-                sel = self.win.create_file_dialog(
+                sel = self._dialog(lambda: self.win.create_file_dialog(
                     webview.OPEN_DIALOG, allow_multiple=True,
-                    file_types=("压缩包 (*.zip)", "所有文件 (*.*)"))
+                    file_types=("压缩包 (*.zip)", "所有文件 (*.*)")))
         except Exception as e:
             return {"ok": False, "error": f"文件选择框打不开：{e}"}
         if not sel:
@@ -1448,10 +1569,13 @@ class Api:
             except Exception as e:
                 skipped.append(f"{name}: {e}")
         self._log(f"[res] 导入 {key}: 加 {len(added)} 个，跳过 {len(skipped)} 个")
-        return {"ok": True, "added": added, "skipped": skipped, "list": self.list_resources()}
+        return {"ok": True, "added": added, "skipped": skipped, "list": self._list_resources_now()}
 
     def delete_resource(self, kind: str, name: str) -> dict:
         """删掉 光影/材质包/存档 里的一个条目（只认单层文件名，禁止路径穿越）。"""
+        return self._start_job("res_delete", self._delete_resource_now, kind, name)
+
+    def _delete_resource_now(self, kind: str, name: str) -> dict:
         import shutil
         key = (kind or "").strip().lower()
         if key not in self._RES_LABELS:
@@ -1465,13 +1589,13 @@ class Api:
             return {"ok": False, "error": "找不到这个文件"}
         try:
             if os.path.isdir(target) and not os.path.islink(target):
-                shutil.rmtree(target)
+                wincompat.rmtree_retry(target)
             else:
                 os.remove(target)
         except OSError as e:
             return {"ok": False, "error": f"删除失败：{e}"}
         self._log(f"[res] 删除 {key}/{nm}")
-        return {"ok": True, "list": self.list_resources()}
+        return {"ok": True, "list": self._list_resources_now()}
 
     # ── 崩溃日志导出：游戏崩溃时把崩溃原因另存到玩家选的任意位置 ──
     def _build_crash_export(self, code: int | None = None, gd: str | None = None,
@@ -1534,9 +1658,9 @@ class Api:
         home = os.path.expanduser("~")
         desktop = os.path.join(home, "Desktop")
         try:
-            picked = self.win.create_file_dialog(
+            picked = self._dialog(lambda: self.win.create_file_dialog(
                 dlg, directory=desktop if os.path.isdir(desktop) else home,
-                save_filename=rep.get("name") or "cogcraft-crash.txt")
+                save_filename=rep.get("name") or "cogcraft-crash.txt"))
         except Exception as e:
             self._log(f"[crash] 保存对话框打不开：{e}")
             return {"error": f"打不开保存对话框：{e}"}
@@ -1562,10 +1686,14 @@ class Api:
             return ""
 
     def export_resource_pack(self) -> dict:
-        """管理端：把已同步好的客户端目录按当前变体打成资源包 zip，存到选的位置。
+        """管理端：把已同步好的客户端目录按当前变体打成资源包 zip，存到选的位置（后台任务）。
 
         包里只带清单里该变体的文件（不带玩家私货），每个文件校验 sha1 后才打进去。
+        464MB 逐个 sha1 + 压缩要几十秒 —— 必须走后台，不能压在 JS→Python 桥上。
         """
+        return self._start_job("bundle_export", self._export_resource_pack_now)
+
+    def _export_resource_pack_now(self) -> dict:
         vid = self._bundle_variant_id()
         if not vid:
             return {"error": "还没拿到清单，稍后再试"}
@@ -1584,9 +1712,9 @@ class Api:
         desk = os.path.join(home, "Desktop")
         fname = f"cogcraft-资源包-{vid}-{time.strftime('%Y%m%d')}.zip"
         try:
-            picked = self.win.create_file_dialog(
+            picked = self._dialog(lambda: self.win.create_file_dialog(
                 dlg, directory=desk if os.path.isdir(desk) else home,
-                save_filename=fname)
+                save_filename=fname))
         except Exception as e:
             return {"error": f"打不开保存对话框：{e}"}
         if not picked:
@@ -1604,10 +1732,13 @@ class Api:
         return res
 
     def import_resource_pack(self) -> dict:
-        """玩家侧：选一个资源包 zip，按 bundle.json 校验后解到客户端目录。
+        """玩家侧：选一个资源包 zip，按 bundle.json 校验后解到客户端目录（后台任务）。
 
         只校验 sha1 相符才落盘；之后照常同步，只会补缺的那几个文件。
         """
+        return self._start_job("bundle_import", self._import_resource_pack_now)
+
+    def _import_resource_pack_now(self) -> dict:
         try:
             import webview as _wv
         except Exception as e:
@@ -1622,10 +1753,10 @@ class Api:
         home = os.path.expanduser("~")
         want_dir = os.path.join(home, "Downloads")
         try:
-            picked = self.win.create_file_dialog(
+            picked = self._dialog(lambda: self.win.create_file_dialog(
                 dlg, directory=want_dir if os.path.isdir(want_dir) else home,
                 allow_multiple=False,
-                file_types=("资源包 (*.zip)", "所有文件 (*.*)"))
+                file_types=("资源包 (*.zip)", "所有文件 (*.*)")))
         except Exception as e:
             return {"error": f"打不开选择对话框：{e}"}
         if not picked:
@@ -1670,15 +1801,17 @@ class Api:
         if want_test and self.tier() not in ("beta", "admin"):
             raise ValueError("这个账号没有测试版本权限")
         self.settings["variant"] = fam
+        switched = False
         if want_test != (self.mode() == "test"):
             self.settings["mode"] = "test" if want_test else "normal"
             # 玩家显式选了常规版本 = 明确表示不要测试服，别让档位刷新又把他切回去
             self.settings["auto_test_opt_out"] = not want_test
             self._clear_filecache()
+            switched = True
             self._log(f"[variant] 选 {vid} → 模式 {self.mode()}，"
                       f"资源目录 {self.game_dir()}")
         save_settings(self.settings)
-        return self.state()
+        return self._replan_light_state() if switched else self.state()
 
     def set_memory(self, mb: int) -> dict:
         self.settings["memory_mb"] = int(mb) if mb else None
@@ -1756,8 +1889,8 @@ class Api:
             self._log(f"[auth] 注册并登录成功: {reg.get('name')}")
             self._clear_foreign_ban(reg.get("name") or username)
             delstate_mod.clear(appdata_dir())
-            self._ban_check_now()             # 封禁不拦登录：拉一次状态写标记（禁连服）
-            self.refresh_tier(force=True)     # 新账号一律 normal，问一次不吃亏
+            self._ban_check_now()             # 封禁不拦登录：拉一次状态写标记（禁连服，必须同步）
+            self._run_bg(lambda: self.refresh_tier(force=True))  # 新账号一律 normal，问一次不吃亏
             return {"ok": True, "state": self._auth_state()}
         except auth_mod.AuthError as e:
             if getattr(e, "banned", False):
@@ -1976,10 +2109,11 @@ class Api:
             self._log(f"[auth] 登录成功: {rec.get('player_name')}")
             self._clear_foreign_ban(rec.get("player_name") or username)
             delstate_mod.clear(appdata_dir())   # 换号登录：清旧号冷静期标记，稍后按服务端状态重建
+            # 封禁状态必须**同步**拿到（登录成功到玩家点启动之间不能有窗口：封了还能点启动）。
+            # 它是一次几十字节的本地代理请求；之前登录慢是 device 指纹的 PowerShell，已预热。
             self._ban_check_now()             # 封禁不拦登录：拉一次状态写标记（禁连服）
-            # 登录后立刻问档位：测试模式能不能用由它决定。
-            # 拉不到只写日志，绝不让登录失败。
-            self.refresh_tier(force=True)
+            # 档位不拦登录：丢后台拉（拉不到只写日志，绝不让登录失败）。
+            self._run_bg(lambda: self.refresh_tier(force=True))
             return {"ok": True, "state": self._auth_state()}
         except auth_mod.AuthError as e:
             if getattr(e, "banned", False):
@@ -2215,6 +2349,9 @@ class Api:
           · 老目录有文件、新的是空的 → 整目录搬过去（同盘等于改名，很快；跨盘是复制）
           · 搬不动 / 新位置已有文件 → 不搬，按新位置对齐（缺的还是重下）
         """
+        return self._start_job("set_game_dir", self._set_game_dir_now, path)
+
+    def _set_game_dir_now(self, path: str) -> dict:
         if sys.platform != "win32":
             return {"error": "这个版本只在 Windows 上支持改位置"}
         if self.busy or self.proc is not None:
@@ -2681,6 +2818,11 @@ class Api:
 # ────────────────────────── 入口 ──────────────────────────
 
 def main():
+    # Windows 体检（系统版本 / 64 位 / WebView2 Runtime）必须在读配置、起窗口之前：
+    # 缺 WebView2 时 pywebview 起窗口会直接抛异常，窗口都没有玩家就看不到任何提示 ——
+    # 那表现就是「双击之后什么都没发生」。这里改成原生 MessageBox 说清楚原因再退出。
+    wincompat.preflight()
+
     try:
         import webview
     except ImportError:

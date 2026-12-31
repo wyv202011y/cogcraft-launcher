@@ -62,9 +62,16 @@ def run(java: str, timeout: float = 40.0) -> dict:
         cmd = [java] + JVM_FLAGS + ["-cp", BENCH_DIR, "Bench"]
     else:
         cmd = [java] + JVM_FLAGS + [JAVA_FILE]
+    kw = {}
+    if sys.platform == "win32":
+        # 不隐藏的话跑分时 java 的控制台窗口会闪一下（窗口化进程起控制台子进程的默认行为）
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        kw["startupinfo"] = si
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           cwd=BENCH_DIR)
+                           cwd=BENCH_DIR, **kw)
     except subprocess.TimeoutExpired:
         raise RuntimeError("性能测试超时（%ds），这台机器可能负载过高" % timeout)
     out = (r.stdout or "").strip()

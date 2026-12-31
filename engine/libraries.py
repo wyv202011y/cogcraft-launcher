@@ -11,6 +11,10 @@ cogcraft 拼装引擎 —— 依赖库下载器
 """
 
 import hashlib, json, os, sys, time, urllib.error, urllib.request, ssl, concurrent.futures
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 
 BMCLAPI = "https://bmclapi.bangbang93.com"      # 老域名，偶尔比 bmclapi2 更稳
 UA = "cogcraft-launcher/1.0"
@@ -205,7 +209,7 @@ def ensure_libraries(merged: dict, game_dir: str, os_name: str,
                 tmp = dst + ".part"
                 with open(tmp, "wb") as f:
                     f.write(data)
-                os.replace(tmp, dst)
+                wincompat.replace_retry(tmp, dst)
                 done["n"] += 1
                 done["bytes"] += len(data)
                 return None
@@ -233,7 +237,7 @@ def ensure_libraries(merged: dict, game_dir: str, os_name: str,
                     tmp = dst + ".part"
                     with open(tmp, "wb") as f:
                         f.write(data)
-                    os.replace(tmp, dst)
+                    wincompat.replace_retry(tmp, dst)
                     done["n"] += 1
                     done["bytes"] += len(data)
                     done["insecure"] = done.get("insecure", 0) + 1

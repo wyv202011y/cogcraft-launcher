@@ -18,6 +18,10 @@ from __future__ import annotations
 
 import json
 import os
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 import time
 import urllib.error
 import urllib.request
@@ -465,7 +469,7 @@ def save(appdata_dir: str, base: str, resp: dict) -> dict:
         os.chmod(tmp, 0o600)          # 只有本人可读
     except OSError:
         pass                          # Windows 上不生效，忽略
-    os.replace(tmp, p)
+    wincompat.replace_retry(tmp, p)
     return rec
 
 

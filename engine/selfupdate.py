@@ -25,6 +25,10 @@
 from __future__ import annotations
 
 import os
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 import base64
 import shutil
 import stat
@@ -229,7 +233,7 @@ def unpack(zip_path: str, root: str) -> str:
         target = os.path.join(work, os.path.basename(root))
         if os.path.exists(target):
             shutil.rmtree(target, ignore_errors=True)
-        os.rename(extracted, target)
+        wincompat.rename_retry(extracted, target)
         extracted = target
 
     if sys.platform != "darwin":

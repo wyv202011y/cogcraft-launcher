@@ -111,6 +111,49 @@ def build_dmg(ver: str, sysname: str, arch: str) -> str:
         print("   ", line, flush=True)
 
 
+def write_win_version_file(path: str, ver: str) -> None:
+    """生成 PyInstaller 的 --version-file（exe「属性→详细信息」里的版本与说明）。
+
+    没有版本资源的话属性页全是空白；SmartScreen / 杀软对「无厂商、无版本」的 exe 更警惕。
+    版本号同样只从 app.py 的 VERSION 来。
+    """
+    nums = [int(x) for x in re.findall(r"\d+", ver)[:3]]
+    nums += [0] * (3 - len(nums))
+    tup = f"({nums[0]},{nums[1]},{nums[2]},0)"
+    sver = ".".join(str(x) for x in nums)
+    txt = f"""VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={tup},
+    prodvers={tup},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+    ),
+  kids=[
+    StringFileInfo(
+      [
+      StringTable(
+        '080404B0',
+        [StringStruct('CompanyName', 'CogCraft'),
+        StringStruct('FileDescription', 'CogCraft 启动器'),
+        StringStruct('FileVersion', '{sver}'),
+        StringStruct('InternalName', 'cogcraft'),
+        StringStruct('OriginalFilename', 'cogcraft.exe'),
+        StringStruct('ProductName', 'CogCraft 启动器'),
+        StringStruct('ProductVersion', '{sver}')])
+      ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
+"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(txt)
+    print(f"+ Windows 版本资源: {ver} → {path}", flush=True)
+
+
 def main() -> None:
     arch = sys.argv[1] if len(sys.argv) > 1 else ("arm64" if pf.machine() in ("arm64", "aarch64") else "x64")
     sysname = {"darwin": "mac", "win32": "windows", "linux": "linux"}.get(sys.platform, sys.platform)
@@ -146,7 +189,18 @@ def main() -> None:
                  # 改资源位置的兜底目录框用 tkinter（函数内 import，静态扫不到）
                  "--hidden-import", "tkinter",
                  "--hidden-import", "tkinter.filedialog",
-                 "--collect-all", "webview"]
+                 "--collect-all", "webview",
+                 # 别用 UPX：压过的 exe 是杀软误报大户，还拖慢首次启动
+                 "--noupx"]
+        # exe 的版本资源（属性→详细信息）：没有的话全是空白，SmartScreen/杀软对「无厂商
+        # 无版本」的 exe 更警惕。版本号同样只从 app.py 的 VERSION 来。
+        try:
+            vf = os.path.join(ROOT, "build", "win_version_info.txt")
+            os.makedirs(os.path.dirname(vf), exist_ok=True)
+            write_win_version_file(vf, app_version())
+            args += ["--version-file", vf]
+        except Exception as e:
+            print(f"! 生成 Windows 版本资源失败（不影响打包）: {e}", flush=True)
     else:
         # Linux 不发布（2026-11-24 定）。Linux 没有系统级 webview，只有两条路：
         # Qt（把整个 Chromium 塞进包里，实测 327 MB，是 mac/win 的 5 倍多）或

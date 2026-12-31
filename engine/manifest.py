@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 import re
 import time
 
@@ -255,7 +259,7 @@ def save_cache(path: str, kind: str, files: dict) -> None:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"kind": kind, "files": files}, f)
-        os.replace(tmp, path)
+        wincompat.replace_retry(tmp, path)
     except Exception:
         pass
 

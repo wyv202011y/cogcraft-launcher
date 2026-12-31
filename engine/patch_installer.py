@@ -23,6 +23,10 @@ cogcraft 拼装引擎 —— NeoForge 安装器改写器
 """
 
 import zipfile, json, re, shutil, sys, os
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 
 OLD_PREFIX = "https://maven.neoforged.net/releases/"
 MC_PREFIX = "https://libraries.minecraft.net/"
@@ -134,7 +138,7 @@ def patch_installer(src_jar: str, dst_jar: str, primary: str = "mirror") -> dict
 
             zout.writestr(item, data)
 
-    os.replace(tmp, dst_jar)
+    wincompat.replace_retry(tmp, dst_jar)
     stats["dst_size"] = os.path.getsize(dst_jar)
     return stats
 

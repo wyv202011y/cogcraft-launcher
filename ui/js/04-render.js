@@ -99,6 +99,17 @@ function render(st){
     $('pPct').textContent = '';
     $('pill').className = 'pill'; $('pill').textContent = '检查中';
     $('tbState').textContent = '检查中';
+    // 切版本 / 切模式之后后端也会回 booting=true（重算 sha1 丢后台了）：
+    // 这里自动接着轮询，不然只能指望后端推送（macOS 上会丢）→ 按钮永远停在「正在检查…」。
+    if (!window.__waitingBoot && typeof waitBootDone === 'function') {
+      window.__waitingBoot = true;
+      setTimeout(function(){
+        waitBootDone().then(function(s2){
+          window.__waitingBoot = false;
+          if (s2) render(s2);
+        });
+      }, 300);
+    }
   } else if (pending.files > 0 || needLoader || needClean) {
     ready = false;
     $('btnMain').textContent = pending.files > 0

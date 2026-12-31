@@ -20,6 +20,10 @@ from __future__ import annotations
 
 import http.client
 import os
+try:
+    import wincompat
+except ImportError:   # 按包导入（from engine import xxx）时 engine 目录不在 sys.path
+    from engine import wincompat  # type: ignore
 import random
 import shutil
 import socket
@@ -1031,7 +1035,7 @@ def download_ranges(url: str, dest: str, total: int, parts: int = 16,
             os.remove(p)
         except OSError:
             pass
-    os.replace(tmp, dest)
+    wincompat.replace_retry(tmp, dest)
     return total
 
 
@@ -1124,7 +1128,7 @@ def _download_to(url: str, dest: str, timeout: float = 120.0, retries: int = 3,
             if expect_size and got != expect_size:
                 # 半截文件绝不能落到最终位置：清掉 .part，下次从头来
                 raise _BadContent(f"大小不符：拿到 {got}，清单写 {expect_size}")
-            os.replace(tmp, dest)
+            wincompat.replace_retry(tmp, dest)
             return got
         except Exception as e:
             last = e

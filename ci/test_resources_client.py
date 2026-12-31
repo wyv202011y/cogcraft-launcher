@@ -30,6 +30,20 @@ def bare_api(gd):
     return api
 
 
+def call(api, fn, *a, **kw):
+    """重活现在是后台任务（立刻回 {job:...}）；测试里同步等它跑完直接拿最终结果。"""
+    import time as _t
+    r = fn(*a, **kw)
+    if isinstance(r, dict) and r.get("job"):
+        for _ in range(500):
+            st = api.job_status(r["job"])
+            if st.get("done"):
+                return st.get("result")
+            _t.sleep(0.02)
+        raise AssertionError("job 超时: %r" % (r,))
+    return r
+
+
 print("== list_resources / delete_resource")
 with tempfile.TemporaryDirectory() as gd:
     api = bare_api(gd)
@@ -40,7 +54,7 @@ with tempfile.TemporaryDirectory() as gd:
     open(os.path.join(gd, "shaderpacks", ".hidden"), "wb").write(b"h")
     open(os.path.join(gd, "saves", "world1", "level.dat"), "wb").write(b"z" * 1024)
 
-    r = api.list_resources()
+    r = call(api, api.list_resources)
     check("ok + 三组", r.get("ok") and [g["id"] for g in r["groups"]] ==
           ["shaderpacks", "resourcepacks", "saves"], r)
     g0 = r["groups"][0]
@@ -50,14 +64,14 @@ with tempfile.TemporaryDirectory() as gd:
           any(i["name"] == "world1" and i["is_dir"] and i["size"] == 1024
               for i in r["groups"][2]["items"]), r["groups"][2]["items"])
 
-    r = api.delete_resource("shaderpacks", "bsl.zip")
+    r = call(api, api.delete_resource, "shaderpacks", "bsl.zip")
     check("删文件成功", r.get("ok") and not os.path.exists(os.path.join(gd, "shaderpacks", "bsl.zip")))
-    r = api.delete_resource("saves", "world1")
+    r = call(api, api.delete_resource, "saves", "world1")
     check("删整个存档目录成功", r.get("ok") and not os.path.exists(os.path.join(gd, "saves", "world1")))
-    check("坏类型被拒", api.delete_resource("mods", "x").get("ok") is False)
-    check("路径穿越被拒（../）", api.delete_resource("saves", "../mods").get("ok") is False)
-    check("路径穿越被拒（/）", api.delete_resource("saves", "a/b").get("ok") is False)
-    check("不存在返回 error", api.delete_resource("saves", "nope").get("ok") is False)
+    check("坏类型被拒", call(api, api.delete_resource, "mods", "x").get("ok") is False)
+    check("路径穿越被拒（../）", call(api, api.delete_resource, "saves", "../mods").get("ok") is False)
+    check("路径穿越被拒（/）", call(api, api.delete_resource, "saves", "a/b").get("ok") is False)
+    check("不存在返回 error", call(api, api.delete_resource, "saves", "nope").get("ok") is False)
 
 print("== import_resource（假 file dialog）")
 with tempfile.TemporaryDirectory() as gd, tempfile.TemporaryDirectory() as src:
@@ -80,24 +94,24 @@ with tempfile.TemporaryDirectory() as gd, tempfile.TemporaryDirectory() as src:
     sys.modules["webview"] = fake_webview
     try:
         api.win = DummyWin()
-        r = api.import_resource("shaderpacks")
+        r = call(api, api.import_resource, "shaderpacks")
         check("导入光影 zip 成功", r.get("ok") and r.get("added") == ["newshader.zip"]
               and os.path.exists(os.path.join(gd, "shaderpacks", "newshader.zip")), r)
         check("用的是 OPEN_DIALOG", opened.get("dialog") == 10, opened)
         # 重名 → 自动改名而不是覆盖
-        r = api.import_resource("shaderpacks")
+        r = call(api, api.import_resource, "shaderpacks")
         check("重名自动改名 (1)",
               r.get("ok") and "newshader (1).zip" in (r.get("added") or [])
               and os.path.exists(os.path.join(gd, "shaderpacks", "newshader (1).zip")), r.get("added"))
-        r = api.import_resource("saves")
+        r = call(api, api.import_resource, "saves")
         check("导入存档文件夹（FOLDER_DIALOG）",
               r.get("ok") and os.path.exists(os.path.join(gd, "saves", "myworld", "level.dat")), r)
         check("saves 用 FOLDER_DIALOG", opened.get("dialog") == 20, opened)
         # 取消
         api.win = types.SimpleNamespace(create_file_dialog=lambda *a, **k: None)
-        r = api.import_resource("shaderpacks")
+        r = call(api, api.import_resource, "shaderpacks")
         check("取消 → cancelled", r.get("ok") is False and r.get("cancelled") is True, r)
-        check("未知类型被拒", api.import_resource("mods").get("ok") is False)
+        check("未知类型被拒", call(api, api.import_resource, "mods").get("ok") is False)
     finally:
         sys.modules.pop("webview", None)
 

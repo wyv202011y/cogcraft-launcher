@@ -76,14 +76,16 @@ try:
     check("证书错 → 免验证重下 + sha1 核对通过",
           d == payload and calls == [False, True] and st.get("insecure") == 1, (calls, st))
 
-    # 1c) 没 sha1 → 不降级，原样抛
+    # 1c) 没 sha1 → 绝不降级（1.2.38 起每个源会多试一次，但都不许带 insecure）
     fake, calls = make_fake_get(payload)
     assets_mod._get = fake
     try:
         assets_mod._get_verified("https://x/y", sha1=None, size=None)
         check("没 sha1 不降级", False, "应该抛异常")
     except Exception as e:                       # noqa: BLE001
-        check("没 sha1 不降级", len(calls) == 1 and "CERTIFICATE_VERIFY_FAILED" in str(e), calls)
+        check("没 sha1 不降级",
+              calls and all(c is False for c in calls) and "CERTIFICATE_VERIFY_FAILED" in str(e),
+              calls)
 
     # 1d) 免验证拿到的内容 sha1 不符 → 报错
     fake, calls = make_fake_get(b"tampered")

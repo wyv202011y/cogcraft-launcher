@@ -48,7 +48,7 @@ import wincompat  # noqa: E402  # Windows 兜底：启动前体检（WebView2/�
 APP_NAME = "cogcraft"
 # 版本号唯一来源：CI 打包时从这里读，发版脚本也从这里读。
 # 改版本 = 改这一行，别在别处再写一份。
-VERSION = "1.2.37"
+VERSION = "1.2.38"
 MANIFEST_URL = "https://www.cogcraft.top/client/manifest.json"
 # 启动器自身的更新元数据（几十字节的 JSON），与清单分开：
 # 清单管「游戏文件」，这里管「启动器本体」，两者的发布节奏不同。
@@ -601,6 +601,7 @@ class Api:
         """
         v, e = self._run_on_window_thread(fn, timeout=timeout)
         if e is not None:
+            self._log(f"[dialog] 窗口线程弹框失败：{type(e).__name__}: {e}")
             raise RuntimeError(f"{type(e).__name__}: {e}")
         return v
 
@@ -1779,6 +1780,7 @@ class Api:
     def _export_resource_pack_now(self) -> dict:
         vid = self._bundle_variant_id()
         if not vid:
+            self._log("[bundle] 导出中止：还没拿到清单/没选变体")
             return {"error": "还没拿到清单，稍后再试"}
         try:
             import webview as _wv
@@ -1794,17 +1796,27 @@ class Api:
         home = os.path.expanduser("~")
         desk = os.path.join(home, "Desktop")
         fname = f"cogcraft-资源包-{vid}-{time.strftime('%Y%m%d')}.zip"
+        self._log(f"[bundle] 导出请求：变体 {vid}，弹保存框…")
         try:
             picked = self._dialog(lambda: self.win.create_file_dialog(
                 dlg, directory=desk if os.path.isdir(desk) else home,
                 save_filename=fname))
         except Exception as e:
-            return {"error": f"打不开保存对话框：{e}"}
-        if not picked:
-            return {"cancel": True}
-        path = str(picked[0] if isinstance(picked, (list, tuple)) else picked)
-        if not path.lower().endswith(".zip"):
-            path += ".zip"
+            # 对话框打不开（窗口线程路由失败 / 平台不支持）：别让玩家「点了没反应」，
+            # 直接存桌面并把路径报出来 —— 这条路上以前是静默 return error，界面上
+            # 只看到按钮闪一下。
+            self._log(f"[bundle] 保存框打不开（{type(e).__name__}: {e}），改存桌面")
+            if not os.path.isdir(desk):
+                return {"error": f"打不开保存对话框：{e}"}
+            path = os.path.join(desk, fname)
+        else:
+            if not picked:
+                self._log("[bundle] 保存框返回空（要么点了取消，要么被 pywebview 吞成了 None）")
+                return {"cancel": True}
+            path = str(picked[0] if isinstance(picked, (list, tuple)) else picked)
+            if not path.lower().endswith(".zip"):
+                path += ".zip"
+        self._log(f"[bundle] 开始打包 → {path}")
         res = bundle_mod.export_bundle(self.game_dir(), self.effective_manifest() or {},
                                        vid, path)
         if res.get("ok"):
@@ -2334,6 +2346,26 @@ class Api:
 
         form = self._ui_form()
         if form is None:
+            # macOS 没有 winforms（_ui_form 恒为 None）。Cocoa 的对话框必须回主线程：
+            # pywebview 的 cocoa.create_file_dialog 是从桥线程直接调 AppKit 的，
+            # 后台线程里跑 NSSavePanel 会被吞成 None（界面表现：点了没反应）。
+            if sys.platform == "darwin":
+                try:
+                    from PyObjCTools import AppHelper
+                    done = threading.Event()
+
+                    def _run_mac():
+                        try:
+                            _wrapped()
+                        finally:
+                            done.set()
+
+                    AppHelper.callAfter(_run_mac)
+                    if not done.wait(timeout):
+                        return None, RuntimeError("主线程没在超时内回应")
+                    return box.get("v"), box.get("e")
+                except Exception as e:
+                    return None, e
             _wrapped()
             return box.get("v"), box.get("e")
         try:

@@ -700,6 +700,7 @@ class Pipeline:
             self._emit(Step.ASSETS, 1.0, "已就绪，跳过")
             return
         from assets import ensure_asset_index, download_objects
+        import net as _net
 
         self._emit(Step.ASSETS, 0.02, "获取资源索引…")
         stat: dict = {}
@@ -710,13 +711,43 @@ class Pipeline:
             raise PipelineError("资源索引为空，服务器可能返回了错误内容")
         self._emit(Step.ASSETS, 0.05, f"共 {len(objects)} 个资源文件")
 
-        def cb(done, total, nbytes, tbytes):
-            self._check_cancel()
-            pct = done / total if total else 0
-            self._emit(Step.ASSETS, 0.05 + pct * 0.95,
-                       f"{done}/{total} 个 · {nbytes / 1048576:.0f} MB")
+        # 并发闸门：和「同步模组文件」同一套（起点 16，按实测吞吐自己爬，最多 48）。
+        # 以前这里写死 16 并发且没有闸门 —— 被限速/被拖着时就在 16 条死连接上干等。
+        lim = _net.AdaptiveLimiter(
+            start=_CONN_START, cap=_CONN_CAP, floor=_CONN_FLOOR,
+            on_tune=lambda n, bps, why: self.log(
+                f"[assets] 并发 → {n}（{bps / 1048576:.2f} MB/s，{why}）"))
+        _net.set_limiter(lim)
+        lim.start()
 
-        r = download_objects(objects, self.game_dir, workers=16, progress=cb)
+        stats: dict = {}
+        stop_tick = threading.Event()
+
+        def _ticker():
+            # 1 秒一跳。以前是每 200 个对象才回调一次（3400 = 17×200），
+            # 中间界面一动不动，玩家看到的就是「卡在 3400」。
+            while not stop_tick.wait(1.0):
+                total = stats.get("total") or 0
+                done = stats.get("done") or 0
+                pct = (done / total) if total else 0.0
+                self._emit(Step.ASSETS, 0.05 + pct * 0.95,
+                           f"{done}/{total} 个 · {(stats.get('bytes') or 0) / 1048576:.0f} MB")
+
+        threading.Thread(target=_ticker, name="assets-progress", daemon=True).start()
+        try:
+            r = download_objects(objects, self.game_dir, workers=32, stats=stats,
+                                 should_stop=self._cancel.is_set)
+        finally:
+            stop_tick.set()
+            _net.set_limiter(None)
+            lim.stop()
+            ls = lim.stats()
+            self.log(f"[speed] 资源下载结束：并发峰值 {ls['peak']}，"
+                     f"当前 {ls['limit']}，调档 {ls['tunes']} 次")
+        self._check_cancel()
+        if r.get("rounds", 1) > 1:
+            self.log(f"[assets] 第一轮后有失败，自动重试共 {r['rounds']} 轮，"
+                     f"最后还差 {r.get('error_count', 0)} 个")
         n_insecure = int(r.get("insecure") or 0) + int(stat.get("insecure") or 0)
         if n_insecure:
             # 和 [libs] 那条同一套口径：本机 HTTPS 被拆了，但内容都按 sha1 核对过

@@ -531,6 +531,8 @@ class Pipeline:
         self._emit(Step.LOADER, 0.15 + 0.45 * done[0] / total,
                    f"准备运行库 {done[0]}/{total}")
 
+        phase = {"first": True}
+
         def one(item):
             path, sha, size, fp = item
             os.makedirs(os.path.dirname(fp), exist_ok=True)
@@ -538,22 +540,41 @@ class Pipeline:
             if not path.startswith(BMCLAPI_ONLY):
                 cands.append(ALIYUN + path)      # 阿里云对第三方库更快，兜底用它
             cands.append(BMCLAPI + path)
+            ok = False
             for u in cands:
                 try:
                     _download(u, fp, timeout=90, retries=2, expect_size=size or None)
                     if net.sha1_of_file(fp) == sha:
+                        ok = True
                         break
                     self.log(f"[loader] sha1 不符，换源: {u}")
                 except Exception as e:
                     self.log(f"[loader] 构件失败 {path} @ {u.split('/')[2]}: {type(e).__name__}")
-            tick()
+            if phase["first"]:
+                tick()
+            return ok
+
+        def run(items):
+            # 线程数只决定「有多少活能同时排队」，真正在飞的连接数由闸门控制；
+            # 以前是 16 且没有闸门 —— 70 个小文件在小带宽上要磨 1 分钟。
+            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+                res = list(ex.map(one, items))
+            self._check_cancel()
+            return res
 
         if not left:
             return
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-            futs = [ex.submit(one, it) for it in left]
-            for f in concurrent.futures.as_completed(futs):
-                self._check_cancel()
+        oks = run(left)
+        bad = [t for t, k in zip(left, oks) if not k]
+        if bad:
+            phase["first"] = False
+            self.log(f"[loader] 首轮还缺 {len(bad)} 个，隔 1 秒再补一轮")
+            self._emit(Step.LOADER, 0.58, f"补齐运行库 {len(bad)} 个…")
+            time.sleep(1.0)
+            bad = [t for t, k in zip(bad, run(bad)) if not k]
+            if bad:
+                self.log(f"[loader] 补轮后仍缺 {len(bad)} 个（安装器会用改写后的地址自己补）")
+        self._emit(Step.LOADER, 0.6, "运行库准备完毕")
 
     def _run_installer(self, jar: str) -> tuple[int, list[str]]:
         """跑一次安装器，返回 (退出码, 输出行)。"""
@@ -594,23 +615,48 @@ class Pipeline:
 
         merged = merge_versions(self.game_dir, self.loader_id)
         self._emit(Step.LIBRARIES, 0.3, "下载缺失的运行库…")
-        st = ensure_libraries(merged, self.game_dir, os_name(),
-                              rule_allows, library_path)
+
+        # 和资源(assets)/同步文件同一套：自适应并发闸门 + 1 秒 ticker。
+        # 以前这里 workers=8 且没有任何闸门 —— 慢链路上 8 条连接就是天花板，
+        # 进度也只有「下载缺失的运行库…」一句，看起来像卡住。
+        import net as _net
+        lim = _net.AdaptiveLimiter(
+            start=_CONN_START, cap=_CONN_CAP, floor=_CONN_FLOOR,
+            on_tune=lambda n, bps, why: self.log(
+                f"[libs] 并发 → {n}（{bps / 1048576:.2f} MB/s，{why}）"))
+        _net.set_limiter(lim)
+        lim.start()
+        lib_stats: dict = {}
+        lib_stop = threading.Event()
+
+        def _lib_ticker():
+            while not lib_stop.wait(1.0):
+                total = lib_stats.get("total") or 0
+                got = lib_stats.get("done") or 0
+                pct = (got / total) if total else 0.0
+                self._emit(Step.LIBRARIES, 0.3 + pct * 0.55,
+                           f"{got}/{total} 个运行库 · "
+                           f"{(lib_stats.get('bytes') or 0) / 1048576:.0f} MB")
+
+        threading.Thread(target=_lib_ticker, name="libs-progress", daemon=True).start()
+        try:
+            st = ensure_libraries(merged, self.game_dir, os_name(),
+                                  rule_allows, library_path, stats=lib_stats)
+        finally:
+            lib_stop.set()
+            _net.set_limiter(None)
+            lim.stop()
+            ls = lim.stats()
+            self.log(f"[speed] 运行库下载结束：并发峰值 {ls['peak']}，"
+                     f"当前 {ls['limit']}，调档 {ls['tunes']} 次")
+        if int(st.get("rounds") or 1) > 1:
+            self.log(f"[libs] 首轮有失败，自动补轮到第 {st['rounds']} 轮，"
+                     f"最后还差 {st.get('failed') or 0} 个")
         if st.get("sources"):
             self.log("[libs] 源连通性：" + " ｜ ".join(
                 f"{x['host']}={'通' if x['ok'] else '不通(' + str(x.get('err'))[:40] + ')'}"
                 for x in st["sources"]))
 
-        # 一轮下来还有缺的，先原样重试一次。
-        # 实测失败报告里最常见的是「下载到一半网络抽风」，重试一次就能过，
-        # 不该让玩家自己去点第二遍。
-        if st.get("missing_after"):
-            self._emit(Step.LIBRARIES, 0.6, "有文件没下完，正在重试…")
-            self.log("[libs] 首轮仍有 %d 个缺失，重试一次" % st["missing_after"])
-            st2 = ensure_libraries(merged, self.game_dir, os_name(),
-                                   rule_allows, library_path)
-            if st2.get("downloaded"):
-                st = st2
 
         if st.get("missing_after"):
             # 把「哪个文件、试过哪几个源、为什么失败」写进日志和错误信息，

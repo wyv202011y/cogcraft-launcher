@@ -164,8 +164,13 @@ def probe_sources(sample_url: str, timeout=8) -> list:
 
 
 def ensure_libraries(merged: dict, game_dir: str, os_name: str,
-                     rule_allows, library_path, workers=8):
-    """把 merged['libraries'] 里所有缺失的构件下载到 game_dir/libraries/"""
+                     rule_allows, library_path, workers=32, stats=None):
+    """把 merged['libraries'] 里所有缺失的构件下载到 game_dir/libraries/。
+
+    stats（可选）: 传一个 dict 进来，实时写 {done, total, bytes, total_bytes, failed}
+    —— pipeline 用 1 秒 ticker 读它推进度（和 assets 同一套）。
+    失败的构件在整轮结束后**自动再补一轮**，不用玩家手点重试。
+    """
     lib_root = os.path.join(game_dir, "libraries")
     tasks = []
     for lib in merged["libraries"]:
@@ -182,6 +187,9 @@ def ensure_libraries(merged: dict, game_dir: str, os_name: str,
         tasks.append((rel, dst, url, art.get("size"), art.get("sha1")))
 
     if not tasks:
+        if stats is not None:
+            stats.update({"done": 0, "total": 0, "bytes": 0, "total_bytes": 0,
+                          "failed": 0, "rounds": 0})
         return {"needed": 0, "downloaded": 0, "errors": 0, "missing_after": 0}
 
     TLS_HINT[0] = False
@@ -190,7 +198,10 @@ def ensure_libraries(merged: dict, game_dir: str, os_name: str,
         sources.append({"host": "(根证书)", "ok": False,
                         "err": "已回落到系统根证书：" + CTX_FALLBACK})
     done = {"n": 0, "bytes": 0}
-    errors = []
+    st = stats if stats is not None else {}
+    st.update({"done": 0, "total": len(tasks),
+               "bytes": 0, "total_bytes": sum(int(t[3] or 0) for t in tasks),
+               "failed": 0, "rounds": 0})
 
     def work(t):
         rel, dst, url, size, sha1 = t
@@ -212,6 +223,8 @@ def ensure_libraries(merged: dict, game_dir: str, os_name: str,
                 wincompat.replace_retry(tmp, dst)
                 done["n"] += 1
                 done["bytes"] += len(data)
+                st["done"] = done["n"]
+                st["bytes"] = done["bytes"]
                 return None
             except _Permanent as e:
                 tried.append(f"{_host(u)}: {e}")
@@ -241,15 +254,28 @@ def ensure_libraries(merged: dict, game_dir: str, os_name: str,
                     done["n"] += 1
                     done["bytes"] += len(data)
                     done["insecure"] = done.get("insecure", 0) + 1
+                    st["done"] = done["n"]
+                    st["bytes"] = done["bytes"]
                     return None
                 except Exception as e:
                     tried.append(f"{_host(u)}(免验证): {type(e).__name__}: {str(e)[:60]}")
         # 排障友好：写清「哪个文件、试过哪几个源、各自为什么失败」
-        errors.append({"path": rel, "url": url, "tried": tried})
-        return None
+        return {"path": rel, "url": url, "tried": tried}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        list(ex.map(work, tasks))
+    def run_round(items):
+        st["rounds"] = int(st.get("rounds") or 0) + 1
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(ex.map(work, items))
+
+    res1 = run_round(tasks)
+    retry = [t for t, r in zip(tasks, res1) if r]
+    errors = []
+    if retry:
+        # 一轮下完还剩失败的，隔 0.8 秒整批再补一轮（类似 HMCL 的「失败任务重排队列」）
+        time.sleep(0.8)
+        res2 = run_round(retry)
+        errors = [r for r in res2 if r]
+    st["failed"] = len(errors)
 
     # 复核
     missing_after = 0

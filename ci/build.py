@@ -189,6 +189,8 @@ def main() -> None:
                  # 改资源位置的兜底目录框用 tkinter（函数内 import，静态扫不到）
                  "--hidden-import", "tkinter",
                  "--hidden-import", "tkinter.filedialog",
+                 # 首次启动装配固定版本 WebView2 时用 tkinter.ttk.Progressbar 画进度条（app._prepare_webview2）
+                 "--hidden-import", "tkinter.ttk",
                  "--collect-all", "webview",
                  # 别用 UPX：压过的 exe 是杀软误报大户，还拖慢首次启动
                  "--noupx"]

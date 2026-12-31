@@ -17,7 +17,7 @@ EXPECT = {
     "lib/Microsoft.Web.WebView2.Core.dll": (
         713072, "93698a7f03ad4eb61e011223bb705e3c1a2a8b8d0585208b0db3fb09c6367816"),
     "lib/Microsoft.Web.WebView2.WinForms.dll": (
-        39320, "64165ec9aa8ec6c7e18af9eb73a5f5838048f2701bff0a83f82fec98f016f4f7"),
+        38768, "ef557532dbb4c668cb3a0d56b8aae45266ec7a2e175da6c20180abf9a97787e0"),
     "lib/runtimes/win-x64/native/WebView2Loader.dll": (
         195440, "dd047a017443d2464760e48a135908e95a87d4b2a08e12e2b60ce54d94596044"),
     "lib/runtimes/win-x86/native/WebView2Loader.dll": (
@@ -54,6 +54,15 @@ raw = open(core, "rb").read()
 u16 = raw.decode("utf-16le", errors="ignore")
 check("Core.dll 内嵌版本 1.0.4443.33（配 Runtime 160）", "1.0.4443.33" in u16 and "160.0.4443.33" in u16)
 check("Core.dll 不再是老 SDK 1.0.3856.49", "1.0.3856.49" not in u16)
+# WinForms.dll 必须是 .NET Framework 能载的那份（net462 版）：coreclr/netstandard 版会引用
+# System.Drawing.Common / System.Runtime 4.2，.NET Framework 的 pythonnet 载不进去 →
+# pywebview 的 import_winforms 把它吞成「You must have pythonnet installed…」（1.2.34 就这么翻车的）
+wf = os.path.join(base, "lib", "Microsoft.Web.WebView2.WinForms.dll")
+wraw = open(wf, "rb").read()
+check("WinForms.dll 是 net462 版（.NET Framework 能载），不是 coreclr/netstandard 版",
+      b"System.Drawing.Common" not in wraw)
+check("WinForms.dll 也是 1.0.4443.33", "1.0.4443.33" in wraw.decode("utf-16le", errors="ignore"))
+check("Core.dll 是 netfx 版（不引用 System.Drawing.Common）", b"System.Drawing.Common" not in raw)
 check("vendor README 在", os.path.isfile(os.path.join(base, "README.md")))
 
 print("2) ci/build.py 接了覆盖 + 校验")

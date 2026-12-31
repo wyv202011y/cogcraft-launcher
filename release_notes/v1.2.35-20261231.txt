@@ -1,0 +1,2 @@
+· 修复 1.2.34 在 Windows 上打不开（弹「You must have pythonnet installed in order to use pywebview」）：随包换的 WebView2 WinForms 控件库拿成了 coreclr 用的版本，.NET Framework 加载不了
+· 改用同一 SDK（1.0.4443.33）的 .NET Framework 版（net462）；其余与 1.2.34 相同：回到系统 WebView2、白窗看门狗 4 秒补注入

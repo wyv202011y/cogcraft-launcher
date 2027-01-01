@@ -60,6 +60,8 @@ def build_binary(goarch: str, out_path: str, ver: str) -> None:
     ldflags = f"-s -w -X cogcraft.top/launcher/internal/app.Version={ver}"
     if sys.platform == "win32":
         ldflags += " -H=windowsgui"  # 双击不弹控制台黑框（等价于 Wails CLI 的默认行为）
+        # exe 的图标/版本信息/manifest：先生成资源对象（根目录的 rsrc_windows_<arch>.syso 会被 go build 自动链接）
+        run(["go", "run", "./tools/genwinres", "-arch", goarch, "-ver", ver], env=env)
     run(["go", "build", "-tags", "desktop production", "-trimpath",
          "-ldflags", ldflags, "-o", out_path, "."], env=env)
 
@@ -97,6 +99,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleDisplayName</key><string>像素工坊</string>
   <key>CFBundleIdentifier</key><string>top.cogcraft.launcher</string>
   <key>CFBundleExecutable</key><string>cogcraft</string>
+  <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{ver}</string>
   <key>CFBundleVersion</key><string>{ver}</string>
@@ -121,6 +124,12 @@ def build_mac_app(arch: str, ver: str) -> str:
         f.write(INFO_PLIST.format(ver=ver))
     with open(os.path.join(app, "Contents", "PkgInfo"), "w", encoding="utf-8") as f:
         f.write("APPL????")
+    # Finder/Dock 的图标来自 bundle 里的 icon.icns（Info.plist 的 CFBundleIconFile 指它）
+    res_dir = os.path.join(app, "Contents", "Resources")
+    os.makedirs(res_dir, exist_ok=True)
+    icns = os.path.join(ROOT, "assets", "icon.icns")
+    if os.path.exists(icns):
+        shutil.copy2(icns, os.path.join(res_dir, "icon.icns"))
     build_binary("arm64" if arch == "arm64" else "amd64", os.path.join(macos, "cogcraft"), ver)
     # JRE 放 Contents/Resources/：放 Contents/MacOS 里 codesign 会把 runtime 当嵌套代码报
     # "code object is not signed at all"；Resource 目录是资源位，ad-hoc 签名能过（同 1.x）。

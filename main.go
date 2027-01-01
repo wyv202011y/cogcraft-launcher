@@ -18,11 +18,16 @@ import (
 //go:embed all:ui
 var uiFiles embed.FS
 
+// 运行期窗口图标（Windows 任务栏 / macOS Dock 用；exe 文件图标由 tools/genwinres 生成）
+//
+//go:embed assets/icon.png
+var iconPNG []byte
+
 func main() {
 	sub, err := fs.Sub(uiFiles, "ui")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "内嵌 UI 资源损坏:", err)
 		os.Exit(2)
 	}
-	os.Exit(shell.Run(sub))
+	os.Exit(shell.Run(sub, iconPNG))
 }

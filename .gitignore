@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 build/
 dist/
+# Windows 资源对象（ci/build_go.py 调 tools/genwinres 生成，不进仓）
+*.syso
 # 打包用隔离 venv（PyInstaller 只能本平台打本平台，依赖不进仓）
 .venv-build/
 *.spec

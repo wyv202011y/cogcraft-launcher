@@ -28,8 +28,8 @@ import (
 //go:embed bridge.js
 var bridgeJS string
 
-// Run 启动窗口；返回进程退出码。
-func Run(uiFS fs.FS) int {
+// Run 启动窗口；返回进程退出码。icon 是运行期应用图标（PNG；Windows/macOS 都由 Wails 设到窗口/Dock）。
+func Run(uiFS fs.FS, icon []byte) int {
 	if exe, err := os.Executable(); err == nil {
 		store.Init(filepath.Dir(exe))
 	}
@@ -60,6 +60,7 @@ func Run(uiFS fs.FS) int {
 	wailsApp := application.New(application.Options{
 		Name:        "cogcraft",
 		Description: "像素工坊启动器",
+		Icon:        icon,
 		Services: []application.Service{
 			application.NewService(backend),
 		},

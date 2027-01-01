@@ -14,6 +14,8 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'ui/**'
+      - 'assets/**'
+      - 'tools/**'
       - 'ci/build_go.py'
       - '.github/workflows/build-v2.yml'
 

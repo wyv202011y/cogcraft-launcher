@@ -125,13 +125,13 @@ func readSmall(s *Stream, limit int64) ([]byte, error) {
 	return b, nil
 }
 
-func getBytesOnce(ctx context.Context, raw string, timeout time.Duration, retries int) ([]byte, error) {
+func getBytesOnce(ctx context.Context, raw string, timeout time.Duration, retries int, insecure bool) ([]byte, error) {
 	if retries < 1 {
 		retries = 1
 	}
 	var last error
 	for i := 0; i < retries; i++ {
-		st, err := OpenStream(ctx, "GET", raw, nil, false, timeout)
+		st, err := OpenStream(ctx, "GET", raw, nil, insecure, timeout)
 		if err == nil {
 			switch st.Resp.StatusCode {
 			case http.StatusOK, http.StatusPartialContent:
@@ -163,6 +163,14 @@ func getBytesOnce(ctx context.Context, raw string, timeout time.Duration, retrie
 	return nil, fmt.Errorf("请求失败 %s: %w", raw, last)
 }
 
+// GetBytesInsecure 免证书校验取（只在调用方手上握着 sha1/size 能核对内容时才用）。
+func GetBytesInsecure(ctx context.Context, raw string, timeout time.Duration, retries int) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	return getBytesOnce(ctx, raw, timeout, retries, true)
+}
+
 // GetBytes 取一个 URL 的内容。自家域名按 SiteTryOrder 走，全挂且是「没连上」时试内网。
 func GetBytes(ctx context.Context, raw string, timeout time.Duration, retries int) ([]byte, error) {
 	if timeout <= 0 {
@@ -176,14 +184,14 @@ func GetBytes(ctx context.Context, raw string, timeout time.Duration, retries in
 			to = minDur(timeout, MirrorTimeout)
 			r = 1
 		}
-		b, err := getBytesOnce(ctx, u, to, r)
+		b, err := getBytesOnce(ctx, u, to, r, false)
 		if err == nil {
 			return b, nil
 		}
 		last = err
 	}
 	if alt, ok := LanSiteURL(raw); ok && last != nil && ConnDown(last) {
-		return getBytesOnce(ctx, alt, minDur(timeout, LANTimeout), 1)
+		return getBytesOnce(ctx, alt, minDur(timeout, LANTimeout), 1, false)
 	}
 	if last == nil {
 		last = errors.New("未知错误")

@@ -84,6 +84,22 @@ func (s *Stats) AddRx(n int) {
 	s.mu.Unlock()
 }
 
+// AddInsecure 记为「免证书校验重下成功过」的对象数。
+func (s *Stats) AddInsecure() {
+	s.mu.Lock()
+	s.insecure++
+	s.mu.Unlock()
+}
+
+// Reset 把 counters 清零并把 total 设成 n（空批次也要让 ticker 看到数字）。
+func (s *Stats) Reset(done, total int) {
+	s.mu.Lock()
+	s.done, s.total = done, total
+	s.bytes, s.totalBytes, s.rx = 0, 0, 0
+	s.failed, s.rounds, s.insecure = 0, 0, 0
+	s.mu.Unlock()
+}
+
 // Options 是 RunTasks 的可选项。
 type Options struct {
 	Workers     int

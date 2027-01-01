@@ -392,6 +392,7 @@ async function submitAuth(){
       return false;
     }
     try { S = await api.state(); } catch (e) {}
+    if (S) { try { render(S); } catch (e) {} }
     renderWizard();            // 成功后会走「已登录卡片」分支
     return true;
   } catch (e){
@@ -406,6 +407,7 @@ async function submitAuth(){
 async function doLogout(){
   try { await api.auth_logout(); } catch (e) {}
   try { S = await api.state(); } catch (e) {}
+  if (S) { try { render(S); } catch (e) {} }
   renderWizard();
 }
 

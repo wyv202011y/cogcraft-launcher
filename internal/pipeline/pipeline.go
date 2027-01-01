@@ -117,6 +117,10 @@ func New(o Options) (*Pipeline, error) {
 	if p.Workers <= 0 {
 		p.Workers = 32
 	}
+	if p.InstallLoader == nil {
+		// 默认用本包内的 NeoForge 安装器实现（loader.go），调用方不必注入
+		p.InstallLoader = func(ctx context.Context, pl *Pipeline) error { return pl.installLoader(ctx) }
+	}
 	if p.logFn == nil {
 		p.logFn = logging.Infof
 	}

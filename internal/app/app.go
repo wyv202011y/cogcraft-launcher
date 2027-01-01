@@ -55,9 +55,9 @@ type App struct {
 
 	emitFn func(kind string, payload map[string]any)
 
-	// 运行期：后台任务取消
-	runMu     sync.Mutex
-	cancelRun context.CancelFunc
+	// 运行期：单并发闸门（准备/启动任务）+ 安装取消
+	busy      bool
+	runCancel context.CancelFunc
 
 	// 性能实测（来自 settings.bench，硬件指纹对得上才算数）
 	benchRes     *bench.Result

@@ -259,3 +259,20 @@ func errnoIsLock(err error) bool {
 	}
 	return false
 }
+
+var (
+	procOpenProcess      = modKernel32.NewProc("OpenProcess")
+	procSetPriorityClass = modKernel32.NewProc("SetPriorityClass")
+	procCloseHandle      = modKernel32.NewProc("CloseHandle")
+)
+
+// BoostPriority 把游戏进程提到「高」优先级（1% low 过低时下一次启动用一次）。
+func BoostPriority(pid int) bool {
+	h, _, _ := procOpenProcess.Call(0x0200, 0, uintptr(pid)) // PROCESS_SET_INFORMATION
+	if h == 0 {
+		return false
+	}
+	r, _, _ := procSetPriorityClass.Call(h, 0x80) // HIGH_PRIORITY_CLASS
+	procCloseHandle.Call(h)
+	return r != 0
+}

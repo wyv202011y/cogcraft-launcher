@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"cogcraft.top/launcher/internal/banstate"
+	"cogcraft.top/launcher/internal/delstate"
 	"cogcraft.top/launcher/internal/jvm"
 	"cogcraft.top/launcher/internal/manifest"
 	"cogcraft.top/launcher/internal/platform"
@@ -143,6 +145,13 @@ func (a *App) State() map[string]any {
 	if hwReady {
 		hwVal = hw
 	}
+	var banVal, delVal any
+	if m := banstate.Load(a.dataDir); m != nil {
+		banVal = m
+	}
+	if m := delstate.Load(a.dataDir); m != nil {
+		delVal = m
+	}
 	var benchVal any = map[string]any{}
 	if benchRes != nil {
 		benchVal = benchRes
@@ -210,9 +219,9 @@ func (a *App) State() map[string]any {
 	out := map[string]any{
 		"hardware":      hwVal,
 		"hardware_text": hwText,
-		"ban":           nil,
+		"ban":           banVal,
 		"ban_expired":   nil,
-		"deleting":      nil,
+		"deleting":      delVal,
 		"variants":      variants,
 		"variant":       variantID,
 		"variant_family": family,
@@ -245,7 +254,7 @@ func (a *App) State() map[string]any {
 		"data_in_app":      store.InBundle(),
 		"modloader":        ml,
 		"minecraft":        mc,
-		"auth":             map[string]any{"logged_in": false},
+		"auth":             a.AuthState(),
 		"links":            links,
 		"launch_count":     st.LaunchCount,
 		"donate_prompt":    false,

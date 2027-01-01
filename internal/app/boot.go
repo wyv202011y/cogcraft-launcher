@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"cogcraft.top/launcher/internal/auth"
 	"cogcraft.top/launcher/internal/logging"
 	"cogcraft.top/launcher/internal/manifest"
 )
@@ -47,6 +48,9 @@ func (a *App) bootWorker() {
 	}
 	a.refreshPlan(true)
 	a.loadBench()
+	if auth.Load(a.dataDir) != nil {
+		go a.RefreshTier(true)
+	}
 	a.mu.Lock()
 	a.booted = true
 	a.booting = false

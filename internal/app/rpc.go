@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"cogcraft.top/launcher/internal/banstate"
+	"cogcraft.top/launcher/internal/delstate"
 	"cogcraft.top/launcher/internal/logging"
 	"cogcraft.top/launcher/internal/manifest"
 	"cogcraft.top/launcher/internal/platform"
@@ -38,8 +40,54 @@ func init() {
 		return a.Benchmark(argBool(args, 0)), nil
 	})
 	register("server_choice", func(a *App, _ []json.RawMessage) (any, error) { return a.ServerChoice(), nil })
-	register("ban_info", func(a *App, _ []json.RawMessage) (any, error) { return nil, nil })
-	register("del_info", func(a *App, _ []json.RawMessage) (any, error) { return nil, nil })
+	register("ban_info", func(a *App, _ []json.RawMessage) (any, error) {
+		if m := banstate.Load(a.dataDir); m != nil {
+			return m, nil
+		}
+		return nil, nil
+	})
+	register("ban_expired", func(a *App, _ []json.RawMessage) (any, error) {
+		if m := banstate.TakeExpired(a.dataDir); m != nil {
+			return m, nil
+		}
+		return nil, nil
+	})
+	register("del_info", func(a *App, _ []json.RawMessage) (any, error) {
+		if m := delstate.Load(a.dataDir); m != nil {
+			return m, nil
+		}
+		return nil, nil
+	})
+
+	// 登录 / 注册 / 账号面板
+	register("auth_register", func(a *App, args []json.RawMessage) (any, error) {
+		return a.AuthRegister(argStr(args, 0), argStr(args, 1)), nil
+	})
+	register("auth_login", func(a *App, args []json.RawMessage) (any, error) {
+		return a.AuthLogin(argStr(args, 0), argStr(args, 1)), nil
+	})
+	register("auth_logout", func(a *App, _ []json.RawMessage) (any, error) { return a.AuthLogout(), nil })
+	register("auth_delete_account", func(a *App, _ []json.RawMessage) (any, error) {
+		return a.AuthDeleteAccount(), nil
+	})
+	register("auth_cancel_delete", func(a *App, _ []json.RawMessage) (any, error) {
+		return a.AuthCancelDelete(), nil
+	})
+	register("auth_warn_ack", func(a *App, args []json.RawMessage) (any, error) {
+		return a.AuthWarnAck(argInt(args, 0)), nil
+	})
+	register("auth_bind_code", func(a *App, _ []json.RawMessage) (any, error) { return a.AuthBindCode(), nil })
+	register("auth_bind_status", func(a *App, _ []json.RawMessage) (any, error) {
+		return a.AuthBindStatus(), nil
+	})
+	register("refresh_tier", func(a *App, args []json.RawMessage) (any, error) {
+		return map[string]any{"tier": a.RefreshTier(argBool(args, 0))}, nil
+	})
+
+	// 启动 / 准备 / 取消
+	register("launch", func(a *App, _ []json.RawMessage) (any, error) { return a.Launch(), nil })
+	register("start", func(a *App, _ []json.RawMessage) (any, error) { return a.Start(), nil })
+	register("cancel", func(a *App, _ []json.RawMessage) (any, error) { return a.Cancel(), nil })
 
 	register("set_mode", func(a *App, args []json.RawMessage) (any, error) {
 		m := strings.ToLower(strings.TrimSpace(argStr(args, 0)))
@@ -187,16 +235,13 @@ func init() {
 	})
 
 	unportedList := []string{
-		"choose_game_dir", "set_game_dir", "launch", "start", "cancel",
+		"choose_game_dir", "set_game_dir",
 		"check_updates", "check_updates_async", "get_update", "start_update_watch",
 		"open_download_page", "update_capability", "prepare_update",
 		"get_update_progress", "apply_update",
-		"auth_register", "auth_login", "auth_logout",
-		"auth_delete_account", "auth_cancel_delete", "auth_warn_ack",
-		"auth_bind_code", "auth_bind_status",
 		"list_resources", "import_resource", "delete_resource",
 		"export_crash_log", "export_resource_pack", "import_resource_pack",
-		"reveal_file", "refresh_tier", "set_tier",
+		"reveal_file", "set_tier",
 	}
 	for _, n := range unportedList {
 		unported[n] = true

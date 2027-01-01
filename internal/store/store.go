@@ -238,6 +238,11 @@ type Settings struct {
 	LaunchCount    int     `json:"launch_count"`
 	DonatePrompted bool    `json:"donate_prompted"`
 
+	// 硬件探测缓存（12 小时，换配件自动失效）/ 性能实测缓存 / 1% low 后下次启动提优先级
+	HwCache           json.RawMessage `json:"hw_cache,omitempty"`
+	Bench             json.RawMessage `json:"bench,omitempty"`
+	BoostPriorityNext bool            `json:"boost_priority_next,omitempty"`
+
 	Extra map[string]json.RawMessage `json:"-"`
 }
 
@@ -246,6 +251,7 @@ var knownSettingKeys = map[string]bool{
 	"java_path": true, "game_dir": true, "auto_join": true, "windowed": true,
 	"onboarded": true, "server_address": true, "mode": true, "tier": true,
 	"tier_at": true, "auto_test_opt_out": true, "launch_count": true, "donate_prompted": true,
+	"hw_cache": true, "bench": true, "boost_priority_next": true,
 }
 
 // DefaultSettings 全新安装的默认值。

@@ -21,6 +21,7 @@ import (
 
 	"cogcraft.top/launcher/internal/app"
 	"cogcraft.top/launcher/internal/logging"
+	"cogcraft.top/launcher/internal/platform"
 	"cogcraft.top/launcher/internal/store"
 )
 
@@ -39,6 +40,20 @@ func Run(uiFS fs.FS) int {
 	}
 	defer logging.Close(2 * time.Second)
 	logging.Infof("app", "启动 版本=%s 数据目录=%s ui=%s", app.Version, dataDir, uiHint(uiFS))
+
+	// 起窗口前体检（仅 Windows：Win10 版本 / WebView2 运行时；不通过用原生弹框说清原因）
+	if err := platform.Preflight(); err != nil {
+		logging.Errorf("preflight", "%v", err)
+		platform.Alert("cogcraft 启动器", err.Error())
+		return 1
+	}
+	// 单实例：Windows 上双击两次会起两个 WebView2 抢同一个用户数据目录 → 白屏。
+	// 拿不到锁就把已有窗口拉到前台并退出；macOS 由系统合并，这里同样安全（flock）。
+	if !platform.AcquireSingleInstance("cogcraft-launcher") {
+		logging.Infof("app", "已有实例在运行，唤起已有窗口后退出")
+		platform.FocusExisting("像素工坊", "cogcraft")
+		return 0
+	}
 
 	backend := app.New(dataDir)
 

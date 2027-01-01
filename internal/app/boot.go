@@ -17,6 +17,10 @@ func (a *App) bootWorker() {
 	t0 := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+
+	// 1) 硬件（带 12h 缓存；Windows 上要起 PowerShell，必须先于清单）
+	a.detectHardware()
+	// 2) 清单
 	mf, err := manifest.Fetch(ctx, ManifestURL, manifestFetchTimeout, a.dataDir, true)
 	switch {
 	case err != nil:
@@ -42,6 +46,7 @@ func (a *App) bootWorker() {
 		}
 	}
 	a.refreshPlan(true)
+	a.loadBench()
 	a.mu.Lock()
 	a.booted = true
 	a.booting = false

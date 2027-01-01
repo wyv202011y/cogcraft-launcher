@@ -3,12 +3,13 @@ package app
 import (
 	"net"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"cogcraft.top/launcher/internal/jvm"
 	"cogcraft.top/launcher/internal/manifest"
+	"cogcraft.top/launcher/internal/platform"
 	"cogcraft.top/launcher/internal/store"
 )
 
@@ -109,22 +110,42 @@ func (a *App) State() map[string]any {
 	a.mu.RLock()
 	st := *a.settings
 	hw := a.hw
-	if hw == nil {
-		hw = map[string]any{}
-	}
+	hwReady := a.hwReady
+	benchRes := a.benchRes
 	booted := a.booted
 	mfErr := a.manifestErr
 	a.mu.RUnlock()
 
 	mf := a.EffectiveManifest()
 	tier := a.Tier()
+	autoVariant, autoReason := "full", ""
+	if hwReady {
+		autoVariant, autoReason = jvm.RecommendVariant(hw, benchRes)
+	}
 	family := a.VariantFamily()
 	if family == "" {
-		family = "full"
+		family = autoVariant
 	}
 	variantID := a.ResolveVariantID(family, mf)
 	if variantID == "" {
-		variantID = "full"
+		variantID = autoVariant
+	}
+
+	rec := map[string]any{}
+	if booted && hwReady {
+		rec = jvm.Recommend(hw, family, st.MemoryMB, benchRes)
+	}
+	hwText := ""
+	if hwReady {
+		hwText = jvm.Describe(hw)
+	}
+	hwVal := any(map[string]any{})
+	if hwReady {
+		hwVal = hw
+	}
+	var benchVal any = map[string]any{}
+	if benchRes != nil {
+		benchVal = benchRes
 	}
 
 	variants := []manifest.VariantSummary{}
@@ -187,18 +208,18 @@ func (a *App) State() map[string]any {
 	custom := filepath.Clean(baseSel) != filepath.Clean(gameDirDefault)
 
 	out := map[string]any{
-		"hardware":      hw,
-		"hardware_text": "",
+		"hardware":      hwVal,
+		"hardware_text": hwText,
 		"ban":           nil,
 		"ban_expired":   nil,
 		"deleting":      nil,
 		"variants":      variants,
 		"variant":       variantID,
 		"variant_family": family,
-		"variant_auto":  "full",
-		"variant_reason": "",
-		"bench":         map[string]any{},
-		"memory":        map[string]any{},
+		"variant_auto":  autoVariant,
+		"variant_reason": autoReason,
+		"bench":         benchVal,
+		"memory":        rec,
 		"pending": map[string]any{
 			"files":   len(plan.Download),
 			"bytes":   plan.BytesNeeded,
@@ -211,7 +232,7 @@ func (a *App) State() map[string]any {
 		"installed":        a.LoaderReady(),
 		"tier":             tier,
 		"game_dir":         gd,
-		"can_choose_dir":   runtime.GOOS == "windows",
+		"can_choose_dir":   platform.IsWindows(),
 		"game_dir_custom":  custom,
 		"update":           nil,
 		"update_checking":  false,

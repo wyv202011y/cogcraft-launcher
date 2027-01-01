@@ -1,18 +1,16 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"cogcraft.top/launcher/internal/logging"
 	"cogcraft.top/launcher/internal/manifest"
+	"cogcraft.top/launcher/internal/platform"
 )
 
 // handler 是 RPC 方法：参数是 JSON 数组里的元素。
@@ -34,7 +32,10 @@ func init() {
 		return a.jobs.Status(argStr(args, 0)), nil
 	})
 	register("get_theme", func(a *App, _ []json.RawMessage) (any, error) {
-		return map[string]any{"theme": osTheme()}, nil
+		return map[string]any{"theme": platform.Theme()}, nil
+	})
+	register("benchmark", func(a *App, args []json.RawMessage) (any, error) {
+		return a.Benchmark(argBool(args, 0)), nil
 	})
 	register("server_choice", func(a *App, _ []json.RawMessage) (any, error) { return a.ServerChoice(), nil })
 	register("ban_info", func(a *App, _ []json.RawMessage) (any, error) { return nil, nil })
@@ -149,8 +150,12 @@ func init() {
 	})
 
 	register("copy_text", func(a *App, args []json.RawMessage) (any, error) {
-		if err := copyClipboard(argStr(args, 0)); err != nil {
-			return map[string]any{"ok": false, "error": err.Error()}, nil
+		t := strings.TrimSpace(argStr(args, 0))
+		if t == "" || len(t) > 200 {
+			return map[string]any{"ok": false, "error": "没有可复制的内容"}, nil
+		}
+		if !platform.CopyText(t) {
+			return map[string]any{"ok": false, "error": "复制失败"}, nil
 		}
 		return map[string]any{"ok": true}, nil
 	})
@@ -160,7 +165,7 @@ func init() {
 		if !strings.HasPrefix(strings.ToLower(u), "https://") && !strings.HasPrefix(strings.ToLower(u), "http://") {
 			return nil, errors.New("只允许打开 http/https 链接")
 		}
-		if err := openTarget(u, ""); err != nil {
+		if err := platform.OpenTarget(u, ""); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}, nil
 		}
 		return map[string]any{"ok": true}, nil
@@ -175,7 +180,7 @@ func init() {
 			target = filepath.Join(gd, name)
 		}
 		_ = os.MkdirAll(target, 0o755)
-		if err := openTarget(target, gd); err != nil {
+		if err := platform.OpenTarget(target, gd); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}, nil
 		}
 		return map[string]any{"ok": true}, nil
@@ -186,7 +191,7 @@ func init() {
 		"check_updates", "check_updates_async", "get_update", "start_update_watch",
 		"open_download_page", "update_capability", "prepare_update",
 		"get_update_progress", "apply_update",
-		"benchmark", "auth_register", "auth_login", "auth_logout",
+		"auth_register", "auth_login", "auth_logout",
 		"auth_delete_account", "auth_cancel_delete", "auth_warn_ack",
 		"auth_bind_code", "auth_bind_status",
 		"list_resources", "import_resource", "delete_resource",
@@ -258,32 +263,4 @@ func argBool(args []json.RawMessage, i int) bool {
 		return false
 	}
 	return b
-}
-
-// ── 平台小工具（打开链接 / 文件夹 / 剪贴板）──
-
-func openTarget(target, cwd string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.CommandContext(context.Background(), "rundll32", "url.dll,FileProtocolHandler", target)
-	case "darwin":
-		cmd = exec.CommandContext(context.Background(), "open", target)
-	default:
-		cmd = exec.CommandContext(context.Background(), "xdg-open", target)
-	}
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	return cmd.Start()
-}
-
-func osTheme() string {
-	// 1.x 读注册表/系统外观；2.0 先按默认深色，主题模块移植后替换
-	return "dark"
-}
-
-func copyClipboard(text string) error {
-	// 占位：剪贴板模块（Wails Clipboard API 或平台命令）后续移植
-	return errors.New("剪贴板尚未移植")
 }

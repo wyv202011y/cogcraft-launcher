@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 
+	"cogcraft.top/launcher/internal/bench"
+	"cogcraft.top/launcher/internal/hardware"
 	"cogcraft.top/launcher/internal/logging"
 	"cogcraft.top/launcher/internal/manifest"
 	"cogcraft.top/launcher/internal/store"
@@ -32,7 +34,8 @@ type App struct {
 
 	dataDir  string
 	settings *store.Settings
-	hw       map[string]any
+	hw       hardware.Report
+	hwReady  bool // 硬件探测已经做过（state 里 hardware_text 等据此决定给不给）
 
 	// 清单与指纹缓存
 	manifest    *manifest.Manifest
@@ -53,8 +56,10 @@ type App struct {
 	// 运行期：后台任务取消
 	runMu     sync.Mutex
 	cancelRun context.CancelFunc
-	// 引导期内存缓存：硬件探测等未移植模块的占位数据
-	bench map[string]any
+
+	// 性能实测（来自 settings.bench，硬件指纹对得上才算数）
+	benchRes     *bench.Result
+	benchRunning bool
 }
 
 // New 初始化后端（不联网、不阻塞）。
@@ -65,7 +70,6 @@ func New(dataDir string) *App {
 	a := &App{
 		dataDir:   dataDir,
 		settings:  store.LoadSettings(dataDir),
-		hw:        map[string]any{},
 		fileCache: manifest.LoadCache(filepath.Join(dataDir, "filecache.json")),
 		events:    &Events{},
 		jobs:      NewJobs(),

@@ -64,11 +64,11 @@ type Stats struct {
 
 // StatsSnap 是一致性快照。
 type StatsSnap struct {
-	Done, Total         int
-	Bytes, TotalBytes   int64
-	Rx                  int64
-	Failed, Rounds      int
-	Insecure            int
+	Done, Total       int
+	Bytes, TotalBytes int64
+	Rx                int64
+	Failed, Rounds    int
+	Insecure          int
 }
 
 func (s *Stats) Snapshot() StatsSnap {
@@ -186,18 +186,6 @@ func RunTasks(ctx context.Context, tasks []Task, o Options) Result {
 		o.log("speed", "下载结束：并发峰值 %d，当前 %d，调档 %d 次", s.Peak, s.Limit, s.Tunes)
 	}()
 
-	nextPart := func(size int64) int {
-		if size < splitMin {
-			return 1
-		}
-		snap := st.Snapshot()
-		rem := snap.Total - snap.Done
-		if rem < 1 {
-			rem = 1
-		}
-		return SplitPartsFor(rem)
-	}
-
 	fetch := func(u string, t *Task, parts int, insecure bool) error {
 		size := t.Size
 		to := t.Timeout
@@ -236,7 +224,7 @@ func RunTasks(ctx context.Context, tasks []Task, o Options) Result {
 		}
 		sha := t.SHA1
 		allowEmpty := t.AllowEmpty || t.Size == 0
-		parts := nextPart(t.Size)
+		parts := PartsForFile(t.Size, splitMin)
 		var tries []string
 		certBlocked := false
 		for _, u := range t.URLs {

@@ -33,10 +33,10 @@ import (
 const (
 	UA = "cogcraft-launcher/2.0"
 
-	LANHost     = "192.168.3.40"
-	LANSitePort = 25585 // 家里 nginx 静态站：清单 / 启动器元数据 / 客户端文件
-	LANAuthPort = 8899  // 认证服生产形态：合流在 modadmin 里，挂在 /auth 前缀下
-	LANTimeout  = 4 * time.Second
+	LANHost       = "192.168.3.40"
+	LANSitePort   = 25585 // 家里 nginx 静态站：清单 / 启动器元数据 / 客户端文件
+	LANAuthPort   = 8899  // 认证服生产形态：合流在 modadmin 里，挂在 /auth 前缀下
+	LANTimeout    = 4 * time.Second
 	MirrorTimeout = 6 * time.Second
 
 	maxGetBytes = 32 << 20 // get_bytes 读小文件的上限，防被灌爆
@@ -149,12 +149,33 @@ var (
 	httpInsec  *http.Client
 )
 
+// dialIPv4First 与 1.x 的 prefer_ipv4() 对齐：先试 IPv4，只有 IPv4 不可用才回落 IPv6。
+//
+// Go 的 net.Dialer 按 RFC 6724 排地址，双栈主机在 IPv6 能建成连接时会走 IPv6
+// （Happy Eyeballs 300ms 内建成就不再试 v4）。国内家宽的 IPv6 到 Fastly / Cloudflare
+// 常常只有几 KB/s（日志里 cdn.modrinth.com 5~17KB/s、maven.ftb.dev 4~38KB/s，
+// 纯 v4 的 cogcraft.top / forgecdn 快一个量级），1.x 把 getaddrinfo 里的 IPv4 排到
+// 前面绕开了它；Go 侧不重排就会退化成走坏掉的 IPv6。
+func dialIPv4First() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "tcp" || network == "tcp4" {
+			if c, err := d.DialContext(ctx, "tcp4", addr); err == nil {
+				return c, nil
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		return d.DialContext(ctx, network, addr)
+	}
+}
+
 func newTransport(insecure bool) *http.Transport {
 	t := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           dialIPv4First(),
 		MaxIdleConns:          200,
-		MaxIdleConnsPerHost:   32,
+		MaxIdleConnsPerHost:   64, // 最多 48 条同站并发 + probe/重试，留余量免得反复握手
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: time.Second,

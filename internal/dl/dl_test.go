@@ -180,9 +180,48 @@ func TestBigFileSplitsIntoRanges(t *testing.T) {
 		}
 	}
 	ts.mu.Unlock()
-	// 2MB / 256KB = 8 片
-	if len(dataRanges) != 8 {
-		t.Fatalf("expected 8 range requests, got %d: %v", len(dataRanges), dataRanges)
+	// 2MB 按大小拆片（每片约 1MB）→ 2 条 Range
+	if len(dataRanges) != 2 {
+		t.Fatalf("expected 2 range requests, got %d: %v", len(dataRanges), dataRanges)
+	}
+}
+
+// 大文件旁边排着一堆任务时照样按大小拆片：旧口径按「剩余任务数」摊，
+// 剩 ≥32 个时 60MB 的包也只有 1 片，被单连接限速拖死（真机日志里 53 分钟没下完）。
+func TestBigFileSplitsWithManyPending(t *testing.T) {
+	ts := newTestServer(t)
+	dir := t.TempDir()
+	var tasks []Task
+	for i := 0; i < 40; i++ {
+		k := fmt.Sprintf("s%d", i%8)
+		b := ts.small[k]
+		tasks = append(tasks, Task{Key: fmt.Sprintf("t%d", i),
+			Dest: filepath.Join(dir, fmt.Sprintf("t%d.bin", i)),
+			Size: int64(len(b)), SHA1: sha1hex(b),
+			URLs: []string{fmt.Sprintf("%s/small/%s", ts.URL, k)}})
+	}
+	bigDst := filepath.Join(dir, "big.bin")
+	tasks = append(tasks, Task{Key: "big", Dest: bigDst,
+		Size: int64(len(ts.big)), SHA1: sha1hex(ts.big),
+		URLs: []string{ts.URL + "/big"}})
+	res := RunTasks(context.Background(), tasks, Options{Workers: 64, Stats: &Stats{}})
+	if res.ErrorCount != 0 || res.Downloaded != 41 {
+		t.Fatalf("res=%+v", res)
+	}
+	ts.mu.Lock()
+	var dataRanges []string
+	for _, r := range ts.rangeReqs {
+		if r != "bytes=0-0" {
+			dataRanges = append(dataRanges, r)
+		}
+	}
+	ts.mu.Unlock()
+	if len(dataRanges) != 2 {
+		t.Fatalf("big file should split into 2 ranges with 40 pending tasks, got %d: %v",
+			len(dataRanges), dataRanges)
+	}
+	if b, err := os.ReadFile(bigDst); err != nil || sha1hex(b) != sha1hex(ts.big) {
+		t.Fatalf("big content mismatch err=%v", err)
 	}
 }
 
@@ -240,11 +279,18 @@ func TestStopIsNotFailure(t *testing.T) {
 	}
 }
 
-func TestSplitPartsTable(t *testing.T) {
-	cases := map[int]int{64: 1, 32: 1, 16: 2, 8: 4, 4: 8, 3: 10, 2: 16, 1: 16}
-	for rem, want := range cases {
-		if got := SplitPartsFor(rem); got != want {
-			t.Errorf("SplitPartsFor(%d)=%d want %d", rem, got, want)
+func TestPartsForFileTable(t *testing.T) {
+	const mb = int64(1 << 20)
+	cases := []struct {
+		size int64
+		want int
+	}{
+		{0, 1}, {mb - 1, 1}, {mb, 1}, {2 * mb, 2}, {5 * mb, 5},
+		{16 * mb, 16}, {32 * mb, 16}, {60*mb + 12345, 16},
+	}
+	for _, c := range cases {
+		if got := PartsForFile(c.size, SplitMin); got != c.want {
+			t.Errorf("PartsForFile(%d)=%d want %d", c.size, got, c.want)
 		}
 	}
 }

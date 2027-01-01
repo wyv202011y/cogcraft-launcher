@@ -401,11 +401,22 @@ func (p *Pipeline) stepFiles(ctx context.Context) error {
 			h  string
 			sp float64
 		}
-		var list []kv
+		// 各 host 并发测（1.x 也是线程池并发）：6 个源串行 × 5s 会白等 21 秒。
+		type pres struct {
+			h  string
+			sp float64
+		}
+		ch := make(chan pres, len(samples))
 		for h, s := range samples {
-			sp := probeHost(ctx, s.url, 256<<10, 5*time.Second)
-			speeds[h] = sp
-			list = append(list, kv{h, sp})
+			go func(h string, s sample) {
+				ch <- pres{h: h, sp: probeHost(ctx, s.url, 256<<10, 5*time.Second)}
+			}(h, s)
+		}
+		var list []kv
+		for range samples {
+			r := <-ch
+			speeds[r.h] = r.sp
+			list = append(list, kv{r.h, r.sp})
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i].sp > list[j].sp })
 		var parts []string

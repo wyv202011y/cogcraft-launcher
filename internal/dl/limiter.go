@@ -2,7 +2,7 @@
 //
 // 三件核心：
 //   - Limiter：自适应并发闸门 —— 只认 429/503 才退让，吞吐掉不降档（见 limiter.go）；
-//   - SplitPartsFor：大文件按「此刻还剩几个任务」动态拆 Range 分片（越到尾巴拆得越狠）；
+//   - PartsForFile：大文件按大小拆 Range 分片（大包从一开始就摊到多条连接）；
 //   - RunTasks：任务表 {key,dest,size,sha1,urls} → 候选源逐个试、校验、证书被拆按 sha1 兜底、
 //     失败补轮、实时 stats 给 1 秒 ticker 读。
 package dl
@@ -13,16 +13,16 @@ import (
 	"time"
 )
 
-// 并发 / 分片参数（与 1.2.45 一致）。
+// 并发 / 分片参数（总并发沿用 1.2.45；分片口径改为按文件大小拆，见 PartsForFile）。
 const (
 	ConnStart = 16
 	ConnCap   = 48
 	ConnFloor = 6
 
-	SplitMin        int64 = 1 << 20 // 小于 1MB 不拆片
-	SplitMaxParts         = 16
-	SplitConnBudget       = 32
-	OwnHostCap            = 5 // cogcraft.top：nginx limit_conn perip 8，留余量
+	SplitMin      int64 = 1 << 20 // 小于 1MB 不拆片
+	SplitTarget   int64 = 1 << 20 // 每个分片的目标大小
+	SplitMaxParts       = 16      // 单文件上限（1.x 口径；48 总并发 ≈ 3 个大包各摊满）
+	OwnHostCap          = 5       // cogcraft.top：nginx limit_conn perip 8，留余量
 )
 
 // DefaultHostCaps 默认的按站连接上限。
@@ -264,14 +264,21 @@ func (l *Limiter) Stats() LimiterStats {
 		Active: l.active, LastBPS: l.lastBPS}
 }
 
-// SplitPartsFor 这个文件拆几片：按「此刻还剩几个任务」摊连接预算。
-// 剩 ≥32 个 → 1 片；剩 8 个 → 4 片；剩 ≤2 个 → 16 片。
-func SplitPartsFor(remaining int) int {
-	rem := remaining
-	if rem < 1 {
-		rem = 1
+// PartsForFile 这个大文件拆几片：按文件大小均摊（每片约 SplitTarget），最多 SplitMaxParts 片。
+//
+// 旧口径按「此刻还剩几个任务」摊（剩 ≥32 个 → 每个文件都只有 1 片），结果是
+// 137 个任务在跑的时候，60MB 的 ysm、54MB 的 tacz 等大包从头到尾只占 1 条连接；
+// 等小文件跑完、进收尾阶段，整批就在等这几个被按连接限速的包。
+// 改为按大小拆之后大包从一开始就摊到多条连接，总连接数仍由 Limiter 闸门封顶。
+func PartsForFile(size, splitMin int64) int {
+	if size < splitMin {
+		return 1
 	}
-	p := SplitConnBudget / rem
+	target := SplitTarget
+	if target < splitMin {
+		target = splitMin
+	}
+	p := int((size + target - 1) / target)
 	if p < 1 {
 		p = 1
 	}
@@ -283,11 +290,11 @@ func SplitPartsFor(remaining int) int {
 
 // RateWindow 是 3 秒滑动窗口的瞬时速率（ticker 显示用）。
 type RateWindow struct {
-	mu     sync.Mutex
-	win    time.Duration
+	mu      sync.Mutex
+	win     time.Duration
 	samples []rateSample
-	last   time.Time
-	lastV  float64
+	last    time.Time
+	lastV   float64
 }
 
 type rateSample struct {

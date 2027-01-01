@@ -21,9 +21,11 @@ import (
 	"cogcraft.top/launcher/internal/store"
 )
 
-// 版本与固定地址（与 1.x app.py 顶部常量对齐）。
+// Version 启动器版本（构建时可用 ldflags 覆盖：-X cogcraft.top/launcher/internal/app.Version=...）。
+var Version = "2.0.0-dev"
+
+// 固定地址（与 1.x app.py 顶部常量对齐）。
 const (
-	Version         = "2.0.0-dev"
 	ManifestURL     = "https://www.cogcraft.top/client/manifest.json"
 	LauncherMetaURL = "https://www.cogcraft.top/client/launcher/latest.json"
 )

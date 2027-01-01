@@ -1,0 +1,58 @@
+name: build-v2
+
+# 2.0（Go + Wails v3）测试包：Windows x64 + macOS arm64。
+# 和 1.x 的 build.yml 互不干扰：这里出的包名一律带 `2-`，也不进自更新通道。
+# 手动触发：Actions → build-v2 → Run workflow；push master（改到 Go/UI 时）自动出包。
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'internal/**'
+      - 'main.go'
+      - 'main_headless.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'ui/**'
+      - 'ci/build_go.py'
+      - '.github/workflows/build-v2.yml'
+  tags: ['v2.*']
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build
+        run: python ci/build_go.py x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cogcraft-2-win-x64
+          path: dist/cogcraft-2-win-x64.zip
+          retention-days: 30
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build
+        run: python ci/build_go.py arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cogcraft-2-mac-arm64
+          path: dist/cogcraft-2-mac-arm64.zip
+          retention-days: 30

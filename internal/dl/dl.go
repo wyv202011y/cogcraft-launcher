@@ -109,11 +109,8 @@ type Options struct {
 	Logf        func(tag, format string, args ...any)
 	ExtraRounds int
 	RoundPause  time.Duration
-	HostCaps    map[string]int // nil = 默认（cogcraft.top ≤5）
-	SplitMin    int64          // 0 = 1MB
-	ConnStart   int
-	ConnCap     int
-	ConnFloor   int
+	HostCaps    map[string]int // nil = 默认（cogcraft.top ≤5 / bmclapi ≤16 / mojang ≤24）
+	SplitMin    int64          // 0 = 4MB
 }
 
 func (o *Options) log(tag, format string, args ...any) {
@@ -162,28 +159,20 @@ func RunTasks(ctx context.Context, tasks []Task, o Options) Result {
 		return false
 	}
 
-	limOpts := LimiterOptions{Start: o.ConnStart, Cap: o.ConnCap, Floor: o.ConnFloor}
-	// 日志与 1.2.44 一致： [speed] 并发 → N（X.XX MB/s，why）
-	limOpts.OnTune = func(n int, bps float64, why string) {
-		o.log("speed", "并发 → %d（%.2f MB/s，%s）", n, bps/1048576.0, why)
-	}
-	if o.ConnStart == 0 && o.ConnCap == 0 && o.ConnFloor == 0 {
-		limOpts = LimiterOptions{OnTune: limOpts.OnTune}
-	}
-	lim := NewLimiter(limOpts)
+	// 全局并发固定 ConnCap，不再自适应砍半（一个源的 429 会把所有源一起拖慢，
+	// 真机日志里就是 5MB/s ↔ 几百 KB/s 反复锯齿）。限流由 netx 按站冷却 + 换源处理。
+	lim := NewLimiter(ConnCap)
 	netx.SetGate(lim)
 	if o.HostCaps != nil {
 		netx.SetHostCaps(o.HostCaps)
 	} else {
 		netx.SetHostCaps(DefaultHostCaps())
 	}
-	lim.Start()
 	defer func() {
-		lim.Stop()
 		netx.SetGate(nil)
 		netx.SetHostCaps(nil)
 		s := lim.Stats()
-		o.log("speed", "下载结束：并发峰值 %d，当前 %d，调档 %d 次", s.Peak, s.Limit, s.Tunes)
+		o.log("speed", "下载结束：并发峰值 %d，上限 %d，共 %d 字节", s.Peak, s.Limit, s.Total)
 	}()
 
 	fetch := func(u string, t *Task, parts int, insecure bool) error {
@@ -206,6 +195,11 @@ func RunTasks(ctx context.Context, tasks []Task, o Options) Result {
 			if err == nil {
 				return nil
 			}
+			if netx.IsRateLimited(err) || netx.Permanent(err) {
+				// 这个源被限流/内容永久不可用：直接交给上层换下一个候选源，
+				// 别在同一个源上再试一遍单线程。
+				return err
+			}
 			o.log("split", "%s 分块失败回退单线程：%v", t.Key, err)
 		}
 		_, err := netx.DownloadTo(ctx, u, t.Dest, netx.DownloadOpts{
@@ -227,22 +221,36 @@ func RunTasks(ctx context.Context, tasks []Task, o Options) Result {
 		parts := PartsForFile(t.Size, splitMin)
 		var tries []string
 		certBlocked := false
-		for _, u := range t.URLs {
-			if stopRequested() {
+		for attempt := 0; ; attempt++ {
+			for _, u := range pickCandidates(t.URLs) {
+				if stopRequested() {
+					return taskResult{status: "stop"}
+				}
+				err := fetch(u, t, parts, false)
+				if err == nil {
+					err = verifyFile(t.Dest, t.Size, sha, allowEmpty)
+				}
+				if err == nil {
+					markDone(st, o, t, false, lim)
+					return taskResult{status: "ok"}
+				}
+				if netx.IsCertErr(err) {
+					certBlocked = true
+				}
+				tries = append(tries, shortTry(u, err))
+			}
+			// 候选源全挂了，但至少一个只是「限流冷却中」：等最短的那个冷却完再试一轮，
+			// 别因为一秒钟的冷却把整批任务判失败（资源步 3900 个对象全是同一批源）。
+			if attempt >= 2 {
+				break
+			}
+			wait := rateLimitWait(t.URLs)
+			if wait <= 0 || wait > 5*time.Second {
+				break
+			}
+			if err := timex.Sleep(ctx, wait); err != nil {
 				return taskResult{status: "stop"}
 			}
-			err := fetch(u, t, parts, false)
-			if err == nil {
-				err = verifyFile(t.Dest, t.Size, sha, allowEmpty)
-			}
-			if err == nil {
-				markDone(st, o, t, false, lim)
-				return taskResult{status: "ok"}
-			}
-			if netx.IsCertErr(err) {
-				certBlocked = true
-			}
-			tries = append(tries, shortTry(u, err))
 		}
 		if certBlocked && sha != "" {
 			for _, u := range t.URLs {
@@ -450,4 +458,38 @@ func shortErrText(err error) string {
 
 func shortTry(u string, err error) string {
 	return hostOfURL(u) + ": " + shortErrText(err)
+}
+
+// pickCandidates 把此刻已经堵住的源（限流冷却中 / 按站并发已满）挪到候选列表末尾，
+// 让新任务先去还有余量的镜像 —— 否则 48 个 worker 全排在 bmclapi 的 sem 上干等，
+// official 那边空着也不去。
+func pickCandidates(list []string) []string {
+	if len(list) <= 1 {
+		return list
+	}
+	free := make([]string, 0, len(list))
+	busy := make([]string, 0, len(list))
+	for _, u := range list {
+		if netx.HostBusy(u) {
+			busy = append(busy, u)
+		} else {
+			free = append(free, u)
+		}
+	}
+	if len(free) == 0 {
+		return list
+	}
+	return append(free, busy...)
+}
+
+// rateLimitWait 候选源里仍在限流冷却的最短剩余时间；没有任何源在冷却返回 0。
+func rateLimitWait(urls []string) time.Duration {
+	var min time.Duration
+	for _, u := range urls {
+		d := netx.URLCooldown(u)
+		if d > 0 && (min == 0 || d < min) {
+			min = d
+		}
+	}
+	return min
 }

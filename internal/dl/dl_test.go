@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -87,7 +86,8 @@ func (ts *testServer) handle(w http.ResponseWriter, r *http.Request) {
 		n := ts.flakyCount
 		ts.mu.Unlock()
 		if n == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			// 用 500 而不是 429/503：429/503 现在触发按站冷却 + 任务内等待重试，不会再走到补轮
+			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte("busy"))
 			return
 		}
@@ -164,7 +164,7 @@ func TestBigFileSplitsIntoRanges(t *testing.T) {
 	dst := filepath.Join(dir, "big.bin")
 	res := RunTasks(context.Background(), []Task{{
 		Key: "big", Dest: dst, Size: int64(len(ts.big)), SHA1: sha1hex(ts.big),
-		URLs: []string{ts.URL + "/big"}}}, Options{Workers: 4})
+		URLs: []string{ts.URL + "/big"}}}, Options{Workers: 4, SplitMin: 1 << 20})
 	if res.ErrorCount != 0 {
 		t.Fatalf("res=%+v", res)
 	}
@@ -204,7 +204,7 @@ func TestBigFileSplitsWithManyPending(t *testing.T) {
 	tasks = append(tasks, Task{Key: "big", Dest: bigDst,
 		Size: int64(len(ts.big)), SHA1: sha1hex(ts.big),
 		URLs: []string{ts.URL + "/big"}})
-	res := RunTasks(context.Background(), tasks, Options{Workers: 64, Stats: &Stats{}})
+	res := RunTasks(context.Background(), tasks, Options{Workers: 64, Stats: &Stats{}, SplitMin: 1 << 20})
 	if res.ErrorCount != 0 || res.Downloaded != 41 {
 		t.Fatalf("res=%+v", res)
 	}
@@ -285,8 +285,9 @@ func TestPartsForFileTable(t *testing.T) {
 		size int64
 		want int
 	}{
-		{0, 1}, {mb - 1, 1}, {mb, 1}, {2 * mb, 2}, {5 * mb, 5},
-		{16 * mb, 16}, {32 * mb, 16}, {60*mb + 12345, 16},
+		{0, 1}, {4*mb - 1, 1},
+		{4 * mb, 2}, {8 * mb, 2}, {16 * mb, 2},
+		{40 * mb, 5}, {60 * mb, 8}, {100 * mb, 8},
 	}
 	for _, c := range cases {
 		if got := PartsForFile(c.size, SplitMin); got != c.want {
@@ -295,71 +296,25 @@ func TestPartsForFileTable(t *testing.T) {
 	}
 }
 
-func TestLimiterOnlyBacksOffOn429(t *testing.T) {
-	var rmu sync.Mutex
-	var reasons []string
-	l := NewLimiter(LimiterOptions{Start: 8, Cap: 32, Floor: 4, Step: 8, Window: 40 * time.Millisecond,
-		OnTune: func(n int, bps float64, why string) {
-			rmu.Lock()
-			reasons = append(reasons, why)
-			rmu.Unlock()
-		}})
-	l.Start()
-	// 喂 1 秒「吞吐在掉」的假数据：不应有任何退让，反而应一路爬到 cap
-	go func() {
-		for i := 0; i < 50; i++ {
-			l.Add(400000)
-			time.Sleep(20 * time.Millisecond)
-		}
-	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if l.Stats().Limit == 32 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+func TestFixedLimiterCapsConcurrency(t *testing.T) {
+	l := NewLimiter(2)
+	ctx := context.Background()
+	if err := l.Acquire(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if got := l.Stats().Limit; got != 32 {
-		t.Fatalf("limit=%d, want 32 (no backoff on throughput drop)", got)
+	if err := l.Acquire(ctx); err != nil {
+		t.Fatal(err)
 	}
-	rmu.Lock()
-	defer rmu.Unlock()
-	for _, r := range reasons {
-		if strings.Contains(r, "退让") {
-			t.Fatalf("unexpected backoff reason: %s", r)
-		}
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := l.Acquire(waitCtx); err == nil {
+		t.Fatal("third acquire should block at limit 2")
 	}
-	l.Stop()
-}
-
-func TestLimiterBackoffHalvesAndCools(t *testing.T) {
-	l := NewLimiter(LimiterOptions{Start: 32, Cap: 48, Floor: 6, Step: 8, Window: 80 * time.Millisecond})
-	l.Start()
-	defer l.Stop()
-	l.Backoff("HTTP 429")
-	if got := l.Stats().Limit; got != 16 {
-		t.Fatalf("after backoff limit=%d, want 16", got)
+	l.Release()
+	if err := l.Acquire(ctx); err != nil {
+		t.Fatalf("acquire after release: %v", err)
 	}
-	var cnt atomic.Int32
-	go func() {
-		for cnt.Add(1); cnt.Load() < 6; cnt.Add(1) {
-			l.Add(200000)
-			time.Sleep(20 * time.Millisecond)
-		}
-	}()
-	time.Sleep(220 * time.Millisecond) // 冷却期内只允许小步 +2
-	got := l.Stats().Limit
-	if got <= 16 {
-		t.Fatalf("should creep up during cooldown, got %d", got)
-	}
-	if got > 16+2*3 {
-		t.Fatalf("cooldown step too large: limit=%d", got)
-	}
-
-	// floor：从底往上砍不会低于 floor
-	l2 := NewLimiter(LimiterOptions{Start: 8, Floor: 6, Step: 4, Window: 50 * time.Millisecond})
-	l2.Backoff("HTTP 503")
-	if got := l2.Stats().Limit; got != 6 {
-		t.Fatalf("floor violated: %d", got)
+	if s := l.Stats(); s.Peak != 2 || s.Limit != 2 {
+		t.Fatalf("stats=%+v", s)
 	}
 }

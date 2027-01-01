@@ -56,12 +56,11 @@ type Gate interface {
 	Release()
 }
 
-type backoffer interface{ Backoff(why string) }
-
 var (
 	gateMu   sync.Mutex
 	curGate  Gate
 	hostSems map[string]chan struct{}
+	hostCool map[string]time.Time
 )
 
 // SetGate 装/卸本轮连接闸门（nil = 不限并发）。
@@ -73,6 +72,7 @@ func SetGate(g Gate) {
 
 // SetHostCaps 按 host 子串给并发连接数封顶。自家站 nginx 有 limit_conn perip 8，
 // 一口气 16 条 Range 分片会直接 429 —— 这种按 IP 的硬上限全局闸门管不了，单列一张表。
+// 同时清空按站冷却（新一轮下载从干净状态开始）。
 func SetHostCaps(caps map[string]int) {
 	m := map[string]chan struct{}{}
 	for k, v := range caps {
@@ -82,6 +82,7 @@ func SetHostCaps(caps map[string]int) {
 	}
 	gateMu.Lock()
 	hostSems = m
+	hostCool = map[string]time.Time{}
 	gateMu.Unlock()
 }
 
@@ -89,6 +90,17 @@ func getGate() Gate {
 	gateMu.Lock()
 	defer gateMu.Unlock()
 	return curGate
+}
+
+// hostKeyLocked 按「站点上限表的键」归组主机（bmclapi2/bmclapi 共享同一个冷却）。
+func hostKeyLocked(host string) string {
+	h := strings.ToLower(host)
+	for k := range hostSems {
+		if strings.Contains(h, k) {
+			return k
+		}
+	}
+	return h
 }
 
 func hostSem(host string) chan struct{} {
@@ -106,14 +118,121 @@ func hostSem(host string) chan struct{} {
 	return nil
 }
 
-// acquire 占一个连接坑：先过按站上限（有的话），再过全局闸门。返回释放函数。
+// RateLimitedError 表示这个源正在冷却（刚吃过 429/503），本次请求根本没发出去。
+// 调用方应当换下一个候选源，而不是在原地睡等。
+type RateLimitedError struct {
+	Host       string
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitedError) Error() string {
+	return fmt.Sprintf("源 %s 被限流，冷却中（%.1fs）", e.Host, e.RetryAfter.Seconds())
+}
+
+// IsRateLimited 判断是不是「源被限流」（收到 429/503 或正处在冷却期）。
+func IsRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *StatusError
+	if errors.As(err, &se) && (se.Code == 429 || se.Code == 503) {
+		return true
+	}
+	var rl *RateLimitedError
+	return errors.As(err, &rl)
+}
+
+// noteHostLimited 记下某个源进入冷却：优先按 Retry-After，否则 0.9~1.8s 随机。
+// 只缩这个源，不砍全局并发 —— 全局砍半/慢步回升正是「5MB/s ↔ 几百KB/s」锯齿的来源。
+func noteHostLimited(host, retryAfter string) {
+	d := 900*time.Millisecond + time.Duration(rand.IntN(900))*time.Millisecond
+	if s := strings.TrimSpace(retryAfter); s != "" {
+		if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+			d = time.Duration(f * float64(time.Second))
+			if d > 30*time.Second {
+				d = 30 * time.Second
+			}
+		}
+	}
+	gateMu.Lock()
+	if hostSems == nil {
+		hostCool = map[string]time.Time{}
+	}
+	key := hostKeyLocked(host)
+	until := time.Now().Add(d)
+	if cur, ok := hostCool[key]; !ok || until.After(cur) {
+		hostCool[key] = until
+	}
+	gateMu.Unlock()
+}
+
+// HostCooldown 这个源还要冷却多久（0 = 可用）。
+func HostCooldown(host string) time.Duration {
+	gateMu.Lock()
+	defer gateMu.Unlock()
+	if len(hostCool) == 0 {
+		return 0
+	}
+	key := hostKeyLocked(host)
+	until, ok := hostCool[key]
+	if !ok {
+		return 0
+	}
+	d := until.Sub(time.Now())
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// HostBusy 这个候选源此刻接不了新连接：正在限流冷却，或者按站并发已占满。
+// 下载引擎用它把「已经堵住的源」排到候选列表末尾，先去用还有余量的镜像。
+func HostBusy(raw string) bool {
+	host := hostOf(raw)
+	if host == "" {
+		return false
+	}
+	if HostCooldown(host) > 0 {
+		return true
+	}
+	sem := hostSem(host)
+	if sem == nil {
+		return false
+	}
+	return len(sem) >= cap(sem)
+}
+
+// URLCooldown 这个 URL 所属的源还要冷却多久（0 = 可用）。
+func URLCooldown(raw string) time.Duration { return HostCooldown(hostOf(raw)) }
+
+// acquire 占一个连接坑：先查该源是否在冷却，再过按站上限，最后过全局闸门。
+// 等按站名额时每 150ms 查一次冷却：源中途被限流就立刻放弃，让调用方换下一个源。
 func acquire(ctx context.Context, host string) (func(), error) {
+	if cd := HostCooldown(host); cd > 0 {
+		return nil, &RateLimitedError{Host: host, RetryAfter: cd}
+	}
 	sem := hostSem(host)
 	if sem != nil {
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		t := time.NewTicker(150 * time.Millisecond)
+		waiting := true
+		for waiting {
+			select {
+			case sem <- struct{}{}:
+				waiting = false
+			case <-ctx.Done():
+				t.Stop()
+				return nil, ctx.Err()
+			case <-t.C:
+				if cd := HostCooldown(host); cd > 0 {
+					t.Stop()
+					return nil, &RateLimitedError{Host: host, RetryAfter: cd}
+				}
+			}
+		}
+		t.Stop()
+		if cd := HostCooldown(host); cd > 0 {
+			<-sem
+			return nil, &RateLimitedError{Host: host, RetryAfter: cd}
 		}
 	}
 	g := getGate()
@@ -133,12 +252,6 @@ func acquire(ctx context.Context, host string) (func(), error) {
 			<-sem
 		}
 	}, nil
-}
-
-func backoffGate(code int) {
-	if g, ok := getGate().(backoffer); ok {
-		g.Backoff(fmt.Sprintf("HTTP %d", code))
-	}
 }
 
 // ── HTTP 客户端 ──
@@ -451,7 +564,7 @@ func OpenStream(ctx context.Context, method, rawurl string, headers map[string]s
 		}
 		if resp.StatusCode >= 400 {
 			if resp.StatusCode == 429 || resp.StatusCode == 503 {
-				backoffGate(resp.StatusCode)
+				noteHostLimited(hostOf(cur), resp.Header.Get("Retry-After"))
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			hdr := resp.Header.Clone()

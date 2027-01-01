@@ -1,9 +1,9 @@
-// Package dl 是统一下载引擎（Go 重写版 engine/downloader.py + net.AdaptiveLimiter）。
+// Package dl 是统一下载引擎（Go 重写版 engine/downloader.py）。
 //
-// 三件核心：
-//   - Limiter：自适应并发闸门 —— 只认 429/503 才退让，吞吐掉不降档（见 limiter.go）；
-//   - PartsForFile：大文件按大小拆 Range 分片（大包从一开始就摊到多条连接）；
-//   - RunTasks：任务表 {key,dest,size,sha1,urls} → 候选源逐个试、校验、证书被拆按 sha1 兜底、
+// 核心：
+//   - Limiter：固定上限的全局连接闸门（并发稳定，不再按 429/吞吐自动调档——那正是速度锯齿的来源）；
+//   - netx 的按站上限 + 冷却：某个源 429/503 只退这个源，其余源照跑；
+//   - PartsForFile + RunTasks：大文件按大小拆 Range 分片，任务表逐源试错、校验、证书被拆按 sha1 兜底、
 //     失败补轮、实时 stats 给 1 秒 ticker 读。
 package dl
 
@@ -13,89 +13,50 @@ import (
 	"time"
 )
 
-// 并发 / 分片参数（总并发沿用 1.2.45；分片口径改为按文件大小拆，见 PartsForFile）。
+// 并发 / 分片参数（对齐 PCL 的下载模型）。
 const (
-	ConnStart = 16
-	ConnCap   = 48
-	ConnFloor = 6
+	ConnCap = 48 // 全局并发连接上限（固定，不自动调档）
 
-	SplitMin      int64 = 1 << 20 // 小于 1MB 不拆片
-	SplitTarget   int64 = 1 << 20 // 每个分片的目标大小
-	SplitMaxParts       = 16      // 单文件上限（1.x 口径；48 总并发 ≈ 3 个大包各摊满）
-	OwnHostCap          = 5       // cogcraft.top：nginx limit_conn perip 8，留余量
+	SplitMin        int64 = 4 << 20 // 小于 4MB 不拆片（PCL SmallFileThreshold）
+	SplitTarget     int64 = 8 << 20 // 每个分片的目标大小（PCL TargetSegmentSize）
+	SplitMaxParts         = 8       // 单文件并发上限（PCL 单文件连接上限 8）
+	OwnHostCap            = 5       // cogcraft.top：nginx limit_conn perip 8，留余量
+	BMCLAPIHostCap        = 16      // bmclapi：按 IP 限流（实测并发 32+ 立刻大量 429，16 无错）
+	MojangHostCap         = 16      // resources.download.minecraft.net：实测 48 并发被限速，16 更快
+	ModrinthHostCap       = 16      // cdn.modrinth.com：用户定下的上限（按 IP 限流，超过反而被压速）
 )
 
-// DefaultHostCaps 默认的按站连接上限。
+// DefaultHostCaps 默认的按站连接上限（键是 host 子串）。
 func DefaultHostCaps() map[string]int {
-	return map[string]int{"cogcraft.top": OwnHostCap}
+	return map[string]int{
+		"cogcraft.top":           OwnHostCap,
+		"bmclapi":                BMCLAPIHostCap,
+		"download.minecraft.net": MojangHostCap,
+		"modrinth.com":           ModrinthHostCap,
+	}
 }
 
-// Limiter 自适应并发闸门。
+// Limiter 是固定上限的连接闸门。
 //
-// 行为（1.2.44 起的口径，见 docs/plans §二-3）：
-//   - 每 window 看一次实测吞吐：只要没到 cap 且在跑活，就往上加 step 条；
-//   - 429/503 才有 Backoff：立刻砍半并进冷却期（max(10s, window*5)），
-//     冷却期里每窗只加 max(1, step/4) 小步试探；
-//   - 吞吐下降不是退让信号（单连接被限速的 CDN 加连接只会更快）。
+// 历史教训：以前收到一个 429 就把全局并发砍半、冷却 10 秒再每 2 秒 +2 试探回升，
+// 结果一个源被限流会把所有源一起拖慢，日志里就是 5MB/s ↔ 几百KB/s 反复锯齿
+// （真机日志：并发 48 → 24 → 32 → 40 → 48，速度 7.6 → 1.06 → 27.8 → 13.3 MB/s）。
+// 现在全局并发保持稳定；限流在 netx 里按站冷却 + 换源，不碰这里。
 type Limiter struct {
-	mu       sync.Mutex
-	notify   chan struct{}
-	limit    int
-	cap      int
-	floor    int
-	step     int
-	window   time.Duration
-	active   int
-	peak     int
-	inWin    int64
-	total    int64
-	tunes    int
-	coolTill time.Time
-	lastBPS  float64
-	onTune   func(limit int, bps float64, why string)
-	stop     chan struct{}
-	done     chan struct{}
-	started  bool
-	stopped  bool
+	mu     sync.Mutex
+	notify chan struct{}
+	limit  int
+	active int
+	peak   int
+	bytes  int64
 }
 
-// LimiterOptions 建 Limiter 用；零值取默认。
-type LimiterOptions struct {
-	Start  int
-	Cap    int
-	Floor  int
-	Step   int
-	Window time.Duration
-	OnTune func(limit int, bps float64, why string)
-}
-
-func NewLimiter(o LimiterOptions) *Limiter {
-	if o.Start <= 0 {
-		o.Start = ConnStart
+// NewLimiter 建一个固定上限的闸门；limit <= 0 用 ConnCap。
+func NewLimiter(limit int) *Limiter {
+	if limit <= 0 {
+		limit = ConnCap
 	}
-	if o.Cap <= 0 {
-		o.Cap = ConnCap
-	}
-	if o.Floor <= 0 {
-		o.Floor = ConnFloor
-	}
-	if o.Step <= 0 {
-		o.Step = 8
-	}
-	if o.Window <= 0 {
-		o.Window = 2 * time.Second
-	}
-	return &Limiter{
-		notify: make(chan struct{}),
-		limit:  o.Start,
-		cap:    o.Cap,
-		floor:  o.Floor,
-		step:   o.Step,
-		window: o.Window,
-		onTune: o.OnTune,
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
-	}
+	return &Limiter{notify: make(chan struct{}), limit: limit}
 }
 
 func (l *Limiter) broadcastLocked() {
@@ -103,115 +64,10 @@ func (l *Limiter) broadcastLocked() {
 	l.notify = make(chan struct{})
 }
 
-// Start 开调档循环（幂等）。
-func (l *Limiter) Start() {
-	l.mu.Lock()
-	if l.started {
-		l.mu.Unlock()
-		return
-	}
-	l.started = true
-	l.mu.Unlock()
-	go l.tuneLoop()
-}
-
-// Stop 停调档循环并唤醒所有等待者（迭代结束或退出时调）。
-func (l *Limiter) Stop() {
-	l.mu.Lock()
-	if l.stopped {
-		l.mu.Unlock()
-		return
-	}
-	l.stopped = true
-	close(l.stop)
-	l.broadcastLocked()
-	l.mu.Unlock()
-	if l.started {
-		<-l.done
-	}
-}
-
-func (l *Limiter) tuneLoop() {
-	defer close(l.done)
-	t := time.NewTicker(l.window)
-	defer t.Stop()
-	for {
-		select {
-		case <-l.stop:
-			return
-		case <-t.C:
-			l.mu.Lock()
-			bytes := l.inWin
-			l.inWin = 0
-			active := l.active
-			limit := l.limit
-			bps := float64(bytes) / l.window.Seconds()
-			l.lastBPS = bps
-			if limit >= l.cap || (bytes == 0 && active == 0) {
-				l.mu.Unlock()
-				continue
-			}
-			inc := l.step
-			why := "试探加速"
-			if time.Now().Before(l.coolTill) {
-				inc = l.step / 4
-				if inc < 1 {
-					inc = 1
-				}
-				why = "冷却期小步试探"
-			}
-			nl := limit + inc
-			if nl > l.cap {
-				nl = l.cap
-			}
-			cb := l.applyLocked(nl, bps, why)
-			l.mu.Unlock()
-			if cb != nil {
-				cb(nl, bps, why)
-			}
-		}
-	}
-}
-
-// applyLocked 改 limit 并返回「调档回调」（调用方必须**在解锁之后**调用它，别在锁里做回调）。
-func (l *Limiter) applyLocked(nl int, bps float64, why string) func(int, float64, string) {
-	if nl == l.limit {
-		return nil
-	}
-	l.limit = nl
-	l.tunes++
-	l.broadcastLocked()
-	return l.onTune
-}
-
-// Backoff 收到 429/503 时调用：立刻砍半 + 进冷却期。
-func (l *Limiter) Backoff(why string) {
-	l.mu.Lock()
-	cool := l.window * 5
-	if cool < 10*time.Second {
-		cool = 10 * time.Second
-	}
-	l.coolTill = time.Now().Add(cool)
-	nl := l.limit / 2
-	if nl < l.floor {
-		nl = l.floor
-	}
-	cb := l.applyLocked(nl, l.lastBPS, "限流退让："+why)
-	bps := l.lastBPS
-	l.mu.Unlock()
-	if cb != nil {
-		cb(nl, bps, "限流退让："+why)
-	}
-}
-
 // Acquire 占一个连接坑（active 到 limit 时等；ctx 取消时返回错）。
 func (l *Limiter) Acquire(ctx context.Context) error {
 	for {
 		l.mu.Lock()
-		if l.stopped {
-			l.mu.Unlock()
-			return context.Canceled
-		}
 		if l.active < l.limit {
 			l.active++
 			if l.active > l.peak {
@@ -240,28 +96,25 @@ func (l *Limiter) Release() {
 	l.mu.Unlock()
 }
 
-// Add 记收到的字节（给窗口吞吐和 rx 总数用）。
+// Add 记收到的字节（统计用）。
 func (l *Limiter) Add(n int) {
 	l.mu.Lock()
-	l.inWin += int64(n)
-	l.total += int64(n)
+	l.bytes += int64(n)
 	l.mu.Unlock()
 }
 
 // LimiterStats 是 limiter 的快照。
 type LimiterStats struct {
-	Peak    int
-	Limit   int
-	Tunes   int
-	Active  int
-	LastBPS float64
+	Peak   int
+	Limit  int
+	Active int
+	Total  int64
 }
 
 func (l *Limiter) Stats() LimiterStats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return LimiterStats{Peak: l.peak, Limit: l.limit, Tunes: l.tunes,
-		Active: l.active, LastBPS: l.lastBPS}
+	return LimiterStats{Peak: l.peak, Limit: l.limit, Active: l.active, Total: l.bytes}
 }
 
 // PartsForFile 这个大文件拆几片：按文件大小均摊（每片约 SplitTarget），最多 SplitMaxParts 片。
@@ -279,8 +132,8 @@ func PartsForFile(size, splitMin int64) int {
 		target = splitMin
 	}
 	p := int((size + target - 1) / target)
-	if p < 1 {
-		p = 1
+	if p < 2 {
+		p = 2 // 到了拆片阈值就至少两条连接（单条 8MB 连接在限速 CDN 上要等 10 分钟）
 	}
 	if p > SplitMaxParts {
 		p = SplitMaxParts

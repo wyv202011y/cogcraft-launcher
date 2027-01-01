@@ -246,9 +246,14 @@ func (p *Pipeline) stepLibraries(ctx context.Context) error {
 				if s.Total > 0 {
 					pct = float64(s.Done) / float64(s.Total)
 				}
-				spd := meter.Rate(float64(s.Bytes))
+				// 用实测收到的字节（Rx）算速度：Bytes 只在文件完成时才跳，大文件期间会显示成 0 / 忽高忽低
+				seen := s.Bytes
+				if s.Rx > seen {
+					seen = s.Rx
+				}
+				spd := meter.Rate(float64(seen))
 				p.emit(StepLibraries, 0.3+pct*0.55,
-					fmt.Sprintf("%d/%d 个运行库 · %.0f MB · %s", s.Done, s.Total, float64(s.Bytes)/1048576.0, fmtRate(spd)))
+					fmt.Sprintf("%d/%d 个运行库 · %.0f MB · %s", s.Done, s.Total, float64(seen)/1048576.0, fmtRate(spd)))
 			}
 		}
 	}()
@@ -308,9 +313,14 @@ func (p *Pipeline) stepAssets(ctx context.Context) error {
 				if s.Total > 0 {
 					pct = float64(s.Done) / float64(s.Total)
 				}
-				spd := meter.Rate(float64(s.Bytes))
+				// 速度按实际收到的字节算（Bytes 是完成数，大对象没下完前一直是 0，速度会假性跳水）
+				seen := s.Bytes
+				if s.Rx > seen {
+					seen = s.Rx
+				}
+				spd := meter.Rate(float64(seen))
 				p.emit(StepAssets, 0.05+pct*0.95,
-					fmt.Sprintf("%d/%d 个 · %.0f MB · %s", s.Done, s.Total, float64(s.Bytes)/1048576.0, fmtRate(spd)))
+					fmt.Sprintf("%d/%d 个 · %.0f MB · %s", s.Done, s.Total, float64(seen)/1048576.0, fmtRate(spd)))
 			}
 		}
 	}()
@@ -530,7 +540,6 @@ func (p *Pipeline) stepFiles(ctx context.Context) error {
 	res := dl.RunTasks(ctx, tasks, dl.Options{
 		Workers: 64, Stats: fst, ShouldStop: func() bool { return ctx.Err() != nil },
 		Logf: p.logFn, ExtraRounds: 0, RoundPause: 0,
-		HostCaps: map[string]int{"cogcraft.top": dl.OwnHostCap},
 	})
 	close(stop)
 	if res.Stopped && ctx.Err() != nil {

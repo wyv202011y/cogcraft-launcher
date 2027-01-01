@@ -338,9 +338,21 @@ input[type=text]:focus{ border-color:var(--focus-line); }
   font-size:12.5px; }
 
 /* ── 首次引导 ── */
+/* 引导是等后端挂好桥、bootstrap 回来之后才弹的（冷启动要等一会儿），直接 display 切换
+   会很生硬：改成淡入 + 内容轻微上浮，进来时不突兀。 */
 .wizard{ position:absolute; inset:0; z-index:20; background:var(--wizard);
-  display:none; flex-direction:column; }
-.wizard.on{ display:flex; }
+  display:flex; flex-direction:column;
+  opacity:0; visibility:hidden; pointer-events:none;
+  transition:opacity .22s ease, visibility .22s; }
+.wizard.on{ opacity:1; visibility:visible; pointer-events:auto; }
+.wizard.on .wtop, .wizard.on .wbody, .wizard.on .wfoot{
+  animation:wizIn .34s cubic-bezier(.2,.7,.2,1) both; }
+.wizard.on .wbody{ animation-delay:.05s; }
+.wizard.on .wfoot{ animation-delay:.09s; }
+@keyframes wizIn{ from{ opacity:0; transform:translateY(12px); } to{ opacity:1; transform:none; } }
+@media (prefers-reduced-motion: reduce){
+  .wizard, .wizard.on .wtop, .wizard.on .wbody, .wizard.on .wfoot{ transition:none; animation:none; }
+}
 .wtop{ height:52px; flex:none; display:flex; align-items:center; gap:10px;
   padding:0 26px; border-bottom:1px solid var(--line); }
 .wtop .cur{ color:var(--t-dim); font-size:12.5px; }

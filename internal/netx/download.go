@@ -148,7 +148,7 @@ func getBytesOnce(ctx context.Context, raw string, timeout time.Duration, retrie
 			}
 		}
 		last = err
-		if Permanent(err) {
+		if Permanent(err) || IsRateLimited(err) {
 			break
 		}
 		if i < retries-1 {
@@ -240,7 +240,7 @@ func getConditionalOnce(ctx context.Context, raw string, timeout time.Duration, 
 			return Conditional{Status: http.StatusNotModified}, nil
 		}
 		last = err
-		if Permanent(err) {
+		if Permanent(err) || IsRateLimited(err) {
 			break
 		}
 		if i < retries-1 {
@@ -307,6 +307,9 @@ func SupportsRanges(ctx context.Context, raw string) bool {
 			ok = n == 1
 		}
 		st.Close()
+	} else if IsRateLimited(err) || ctx.Err() != nil {
+		// 源正在冷却 / 被取消：这次结论不可信，别写进缓存
+		return false
 	}
 	rangeProbe.Store(key, ok)
 	return ok
@@ -372,7 +375,7 @@ func DownloadRanges(ctx context.Context, raw, dest string, total int64, parts in
 		wg.Add(1)
 		go func(s, e int64) {
 			defer wg.Done()
-			if err := fetchRangeInto(rctx, raw, f, s, e, o); err != nil {
+			if err := fetchRangePart(rctx, raw, f, s, e, o); err != nil {
 				select {
 				case errCh <- err:
 				default:
@@ -401,27 +404,54 @@ func DownloadRanges(ctx context.Context, raw, dest string, total int64, parts in
 	return total, nil
 }
 
-func fetchRangeInto(ctx context.Context, raw string, f *os.File, s, e int64, o RangeOpts) error {
-	hdr := map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", s, e)}
+// fetchRangePart 下这一段 [s,e]：单段传输中断（对端断流、读超时）就从已写到的偏移续传，
+// 不把整文件的分片全部作废回退单线程（以前任一片抖一下，8 路并发白费、整包重来）。
+// 限流（429/503）/永久错误 / ctx 取消立刻上交，由上层换下一个候选源。
+func fetchRangePart(ctx context.Context, raw string, f *os.File, s, e int64, o RangeOpts) error {
+	pos := s
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		n, err := fetchRangeOnce(ctx, raw, f, pos, e, o)
+		pos += n
+		if err == nil {
+			if pos > e {
+				return nil
+			}
+			err = fmt.Errorf("分片未传完：%d/%d 字节", pos-s, e-s+1)
+		}
+		last = err
+		if IsRateLimited(err) || Permanent(err) || ctx.Err() != nil {
+			return err
+		}
+		if attempt < 2 {
+			if serr := SleepBeforeRetry(ctx, attempt, err, 400*time.Millisecond); serr != nil {
+				return serr
+			}
+		}
+	}
+	return last
+}
+
+// fetchRangeOnce 发一次 Range 请求，从 pos 写到 e（写进分片共享文件 f 的对应偏移）。
+func fetchRangeOnce(ctx context.Context, raw string, f *os.File, pos, e int64, o RangeOpts) (int64, error) {
+	hdr := map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", pos, e)}
 	st, err := OpenStream(ctx, "GET", raw, hdr, o.Insecure, o.Timeout)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer st.Close()
 	if st.Resp.StatusCode != http.StatusPartialContent {
-		return fmt.Errorf("源不支持 Range（HTTP %d）", st.Resp.StatusCode)
+		return 0, fmt.Errorf("源不支持 Range（HTTP %d）", st.Resp.StatusCode)
 	}
-	want := e - s + 1
+	want := e - pos + 1
 	buf := make([]byte, o.Chunk)
 	var got int64
-	off := s
 	for got < want {
 		n, rerr := st.Read(buf)
 		if n > 0 {
-			if _, werr := f.WriteAt(buf[:n], off); werr != nil {
-				return werr
+			if _, werr := f.WriteAt(buf[:n], pos+got); werr != nil {
+				return got, werr
 			}
-			off += int64(n)
 			got += int64(n)
 			if o.OnChunk != nil {
 				o.OnChunk(n)
@@ -431,26 +461,26 @@ func fetchRangeInto(ctx context.Context, raw string, f *os.File, s, e int64, o R
 			break
 		}
 		if rerr != nil {
-			return rerr
+			return got, rerr
 		}
 	}
 	if got != want {
-		return fmt.Errorf("分片长度不符：拿到 %d，应为 %d", got, want)
+		return got, fmt.Errorf("分片长度不符：拿到 %d，应为 %d", got, want)
 	}
-	return nil
+	return got, nil
 }
 
 // ── 整文件下载（带断点续传）──
 
 // DownloadOpts 是 DownloadTo 的可选项。
 type DownloadOpts struct {
-	Timeout     time.Duration
-	Retries     int
-	ChunkSize   int
-	OnChunk     func(int)
-	AllowEmpty  bool
-	Insecure    bool
-	ExpectSize  int64
+	Timeout    time.Duration
+	Retries    int
+	ChunkSize  int
+	OnChunk    func(int)
+	AllowEmpty bool
+	Insecure   bool
+	ExpectSize int64
 }
 
 // DownloadTo 下载到 dest（原子替换）。ExpectSize > 0 且源支持 Range 时支持断点续传。
@@ -512,13 +542,11 @@ func DownloadTo(ctx context.Context, raw, dest string, o DownloadOpts) (int64, e
 		if have == 0 {
 			_ = os.Remove(tmp)
 		}
-		if Permanent(err) {
+		if Permanent(err) || IsRateLimited(err) {
+			// 429/503 不在同一源上死等：该源已进冷却，交回上层换下一个候选源
 			break
 		}
 		if i < retries-1 {
-			if se, ok := err.(*StatusError); ok && se.Code == 429 && i+4 > retries {
-				retries = i + 4 // 429 是服务器明确要求放慢，多给几次机会
-			}
 			if serr := SleepBeforeRetry(ctx, i, err, 1200*time.Millisecond); serr != nil {
 				break
 			}

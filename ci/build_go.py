@@ -54,6 +54,9 @@ def build_binary(goarch: str, out_path: str, ver: str) -> None:
     # Windows: 纯 Go（go-webview2 不要 cgo）；macOS: cgo + 系统 WKWebView
     env["CGO_ENABLED"] = "0" if sys.platform == "win32" else "1"
     env.setdefault("GOPROXY", "https://proxy.golang.org,direct")
+    # 仓库根有个 1.x 留下的 vendor/ 目录（WebView2 SDK 的 dll），Go 会误当成依赖 vendor 模式；
+    # 强制走 module 模式（本地 shell 里 GOFLAGS=-mod=mod 就是这个效果）。
+    env["GOFLAGS"] = "-mod=mod"
     ldflags = f"-s -w -X cogcraft.top/launcher/internal/app.Version={ver}"
     if sys.platform == "win32":
         ldflags += " -H=windowsgui"  # 双击不弹控制台黑框（等价于 Wails CLI 的默认行为）

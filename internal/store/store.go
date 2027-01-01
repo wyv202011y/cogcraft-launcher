@@ -157,15 +157,23 @@ func TargetGameDirWith(sel, sep string) string {
 // ── Java 定位 ──
 
 // BundledJava 随包携带的 64 位 Java（runtime/bin 或 jre/bin）。
+// macOS 的 .app 里 JRE 放在 Contents/Resources/（放 Contents/MacOS 会挡住 ad-hoc 签名），
+// 所以 macOS 多查一个 ../Resources。
 func BundledJava() string {
 	exe := "java"
 	if runtime.GOOS == "windows" {
 		exe = "java.exe"
 	}
-	for _, rel := range []string{filepath.Join("runtime", "bin", exe), filepath.Join("jre", "bin", exe)} {
-		p := filepath.Join(Here(), rel)
-		if _, err := os.Stat(p); err == nil {
-			return p
+	bases := []string{Here()}
+	if runtime.GOOS == "darwin" {
+		bases = append(bases, filepath.Join(Here(), "..", "Resources"))
+	}
+	for _, base := range bases {
+		for _, rel := range []string{filepath.Join("runtime", "bin", exe), filepath.Join("jre", "bin", exe)} {
+			p := filepath.Join(base, rel)
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
 		}
 	}
 	return ""

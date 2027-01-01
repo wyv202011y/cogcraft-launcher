@@ -122,7 +122,9 @@ def build_mac_app(arch: str, ver: str) -> str:
     with open(os.path.join(app, "Contents", "PkgInfo"), "w", encoding="utf-8") as f:
         f.write("APPL????")
     build_binary("arm64" if arch == "arm64" else "amd64", os.path.join(macos, "cogcraft"), ver)
-    copy_runtime(macos)
+    # JRE 放 Contents/Resources/：放 Contents/MacOS 里 codesign 会把 runtime 当嵌套代码报
+    # "code object is not signed at all"；Resource 目录是资源位，ad-hoc 签名能过（同 1.x）。
+    copy_runtime(os.path.join(app, "Contents", "Resources"))
     # ad-hoc 签名（改了 Info.plist 之后必须重签，否则 Gatekeeper 报「已损坏」）
     run(["codesign", "--force", "--sign", "-", app])
     zip_path = os.path.join(dist, f"cogcraft-2-mac-{arch}.zip")

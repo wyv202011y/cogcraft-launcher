@@ -16,7 +16,6 @@ on:
       - 'ui/**'
       - 'ci/build_go.py'
       - '.github/workflows/build-v2.yml'
-  tags: ['v2.*']
 
 jobs:
   build-windows:

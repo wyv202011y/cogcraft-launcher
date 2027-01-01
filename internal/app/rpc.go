@@ -19,7 +19,6 @@ import (
 type handler func(a *App, args []json.RawMessage) (any, error)
 
 var methods = map[string]handler{}
-var unported = map[string]bool{}
 
 func register(name string, fn handler) { methods[name] = fn }
 
@@ -234,18 +233,47 @@ func init() {
 		return map[string]any{"ok": true}, nil
 	})
 
-	unportedList := []string{
-		"choose_game_dir", "set_game_dir",
-		"check_updates", "check_updates_async", "get_update", "start_update_watch",
-		"open_download_page", "update_capability", "prepare_update",
-		"get_update_progress", "apply_update",
-		"list_resources", "import_resource", "delete_resource",
-		"export_crash_log", "export_resource_pack", "import_resource_pack",
-		"reveal_file", "set_tier",
-	}
-	for _, n := range unportedList {
-		unported[n] = true
-	}
+	// 资源目录 / 资源管理
+	register("choose_game_dir", func(a *App, _ []json.RawMessage) (any, error) { return a.ChooseGameDir(), nil })
+	register("set_game_dir", func(a *App, args []json.RawMessage) (any, error) {
+		return a.SetGameDir(argStr(args, 0)), nil
+	})
+	register("list_resources", func(a *App, _ []json.RawMessage) (any, error) { return a.ListResources(), nil })
+	register("import_resource", func(a *App, args []json.RawMessage) (any, error) {
+		return a.ImportResource(argStr(args, 0)), nil
+	})
+	register("delete_resource", func(a *App, args []json.RawMessage) (any, error) {
+		return a.DeleteResource(argStr(args, 0), argStr(args, 1)), nil
+	})
+
+	// 启动器更新检查 / 自更新
+	register("check_updates", func(a *App, args []json.RawMessage) (any, error) {
+		return a.CheckUpdates(argBool(args, 0), argBool(args, 1)), nil
+	})
+	register("check_updates_async", func(a *App, args []json.RawMessage) (any, error) {
+		return a.CheckUpdatesAsync(argBool(args, 0)), nil
+	})
+	register("get_update", func(a *App, _ []json.RawMessage) (any, error) { return a.GetUpdate(), nil })
+	register("start_update_watch", func(a *App, _ []json.RawMessage) (any, error) { return a.StartUpdateWatch(), nil })
+	register("open_download_page", func(a *App, _ []json.RawMessage) (any, error) { return a.OpenDownloadPage(), nil })
+	register("update_capability", func(a *App, _ []json.RawMessage) (any, error) { return a.UpdateCapability(), nil })
+	register("prepare_update", func(a *App, _ []json.RawMessage) (any, error) { return a.PrepareUpdate(), nil })
+	register("get_update_progress", func(a *App, _ []json.RawMessage) (any, error) { return a.GetUpdateProgress(), nil })
+	register("apply_update", func(a *App, _ []json.RawMessage) (any, error) { return a.ApplyUpdate(), nil })
+
+	// 崩溃导出 / 资源包 / 文件定位
+	register("export_crash_log", func(a *App, _ []json.RawMessage) (any, error) { return a.ExportCrashLog(), nil })
+	register("export_resource_pack", func(a *App, _ []json.RawMessage) (any, error) { return a.ExportResourcePack(), nil })
+	register("import_resource_pack", func(a *App, _ []json.RawMessage) (any, error) { return a.ImportResourcePack(), nil })
+	register("reveal_file", func(a *App, args []json.RawMessage) (any, error) {
+		return a.RevealFile(argStr(args, 0)), nil
+	})
+
+	// 档位由认证服下发，客户端不能自行设置（旧 1.x 也没有这个方法）。
+	// 留一个明确回应，免得界面拿到「未知方法」后不知所措。
+	register("set_tier", func(a *App, _ []json.RawMessage) (any, error) {
+		return map[string]any{"ok": false, "error": "档位由认证服下发，客户端不能自行设置；请用 refresh_tier 刷新"}, nil
+	})
 }
 
 // RPC 是前端唯一入口（Wails 绑定方法）：
@@ -259,9 +287,6 @@ func (a *App) RPC(method string, argsJSON string) (string, error) {
 	}
 	fn, ok := methods[method]
 	if !ok {
-		if unported[method] {
-			return "", fmt.Errorf("2.0 尚未实现该方法：%s", method)
-		}
 		return "", fmt.Errorf("未知方法：%s", method)
 	}
 	res, err := fn(a, args)

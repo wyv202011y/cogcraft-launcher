@@ -337,7 +337,7 @@ func (a *App) launchNow(java string) {
 		c.Stdout = logFile
 		c.Stderr = logFile
 	}
-	startedAt := time.Now()
+	startedAt := time.Now().Unix()
 	if err := c.Start(); err != nil {
 		if logFile != nil {
 			logFile.Close()
@@ -345,6 +345,10 @@ func (a *App) launchNow(java string) {
 		a.Emit("error", map[string]any{"text": "启动游戏失败：" + err.Error()})
 		return
 	}
+	a.mu.Lock()
+	a.gameRunning = true
+	a.lastCrash = nil
+	a.mu.Unlock()
 	a.Emit("phase", map[string]any{"phase": "running", "text": "游戏已启动"})
 
 	if platform.IsWindows() && boostNext {
@@ -361,6 +365,9 @@ func (a *App) launchNow(java string) {
 	if logFile != nil {
 		logFile.Close()
 	}
+	a.mu.Lock()
+	a.gameRunning = false
+	a.mu.Unlock()
 	code := 0
 	if werr != nil {
 		var ee *exec.ExitError
@@ -380,6 +387,15 @@ func (a *App) launchNow(java string) {
 		}
 	}
 
+	if code != 0 {
+		if rep := a.buildCrashExport(&code, startedAt); rep != nil {
+			a.mu.Lock()
+			a.lastCrash = rep
+			a.mu.Unlock()
+			logging.Infof("crash", "捕获崩溃现场：%s · %s（%s）", rep.Kind, rep.Reason, rep.Name)
+		}
+	}
+
 	oom := jvm.ScanLogForOOM(filepath.Join(a.GameDir(), "logs", "latest.log"), 0)
 	text := fmt.Sprintf("游戏已退出（代码 %d）", code)
 	if code != 0 {
@@ -387,7 +403,20 @@ func (a *App) launchNow(java string) {
 	}
 	payload := map[string]any{"phase": "exited", "code": code, "text": text}
 	if code != 0 {
-		payload["elapsed_s"] = int(time.Since(startedAt).Seconds())
+		payload["elapsed_s"] = int(time.Now().Unix() - startedAt)
+	}
+	a.mu.RLock()
+	cr := a.lastCrash
+	a.mu.RUnlock()
+	if code != 0 && cr != nil {
+		ck, _ := cr.Kind, cr.Reason
+		if ck != "" && ck != "unknown" {
+			text = fmt.Sprintf("游戏崩溃了：%s · %s", ck, cr.Reason)
+			payload["text"] = text
+		} else if ck != "" {
+			payload["text"] = "游戏意外退出，未识别到具体原因 · 可把崩溃日志另存后发给管理员"
+		}
+		payload["crash"] = map[string]any{"kind": cr.Kind, "reason": cr.Reason, "name": cr.Name}
 	}
 	if oom != nil {
 		if kind, _ := oom["kind"].(string); kind == "heap" {

@@ -69,3 +69,6 @@ func HideWindow(cmd *exec.Cmd) { hideWindow(cmd) }
 
 // IsWindows 让共享代码不用直接散落 runtime.GOOS 判断（平台能力差异统一走这里）。
 func IsWindows() bool { return runtime.GOOS == "windows" }
+
+// IsMac 同理（自更新搬用户数据只在 macOS 需要）。
+func IsMac() bool { return runtime.GOOS == "darwin" }

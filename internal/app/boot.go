@@ -16,6 +16,9 @@ const manifestFetchTimeout = 15 * time.Second
 // → 置 booted → emit("state")。全程不碰 UI 线程。
 func (a *App) bootWorker() {
 	t0 := time.Now()
+	// 上轮自更新残留（没装成的下载包、旧版本备份可能几 GB）与常驻更新轮询：都丢后台
+	go a.cleanupUpdateLeftovers()
+	a.StartUpdateWatch()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 

@@ -15,10 +15,12 @@ import (
 	"sync"
 
 	"cogcraft.top/launcher/internal/bench"
+	"cogcraft.top/launcher/internal/crash"
 	"cogcraft.top/launcher/internal/hardware"
 	"cogcraft.top/launcher/internal/logging"
 	"cogcraft.top/launcher/internal/manifest"
 	"cogcraft.top/launcher/internal/store"
+	"cogcraft.top/launcher/internal/update"
 )
 
 // Version 启动器版本（构建时可用 ldflags 覆盖：-X cogcraft.top/launcher/internal/app.Version=...）。
@@ -62,6 +64,26 @@ type App struct {
 	// 性能实测（来自 settings.bench，硬件指纹对得上才算数）
 	benchRes     *bench.Result
 	benchRunning bool
+
+	// 原生对话框（由桌面外壳注入；nil = 无窗口/测试环境）
+	dialogs Dialogs
+
+	// 游戏进程在跑（Busy 判据之一）
+	gameRunning bool
+
+	// 启动器更新检查状态（对齐 1.x self.update / update_checking）
+	updRes      map[string]any
+	updChecking bool
+	updLa       *update.LauncherUpdate
+
+	// 自更新进度（对齐 1.x su_state）与常驻轮询线程
+	suState     map[string]any
+	suRunning   bool
+	watchOn     bool
+	watchCancel context.CancelFunc
+
+	// 最近一次崩溃现场（export_crash_log 用）
+	lastCrash *crash.Export
 }
 
 // New 初始化后端（不联网、不阻塞）。

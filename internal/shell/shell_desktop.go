@@ -90,6 +90,9 @@ func Run(uiFS fs.FS, icon []byte) int {
 		win.EmitEvent("cogcraft:event", map[string]any{"kind": kind, "data": payload})
 	})
 
+	// 原生对话框（目录/文件/另存为）注入给后端；Wails 自己保证切主线程弹框
+	backend.SetDialogs(&wailsDialogs{app: wailsApp, win: win})
+
 	win.OnWindowEvent(events.Common.WindowClosing, func(_ *application.WindowEvent) {
 		logging.Infof("quit", "窗口关闭")
 	})
@@ -99,6 +102,95 @@ func Run(uiFS fs.FS, icon []byte) int {
 		return 1
 	}
 	return 0
+}
+
+// wailsDialogs 把 app.Dialogs 落到 Wails 的原生系统对话框上。
+// 这些方法只会在后台任务 goroutine 里被调（RPC handler 立刻返回 job），
+// 不会和 Wails 主线程死锁。
+//
+// 注意：Wails 在窗口还没起来时 PromptForSingleSelection 会直接回空串，
+// 这里映射成 canceled —— 调用方按「玩家取消」处理，不误报成功。
+type wailsDialogs struct {
+	app *application.App
+	win application.Window
+}
+
+func (d *wailsDialogs) PickFolder(title, start string) (string, bool, error) {
+	dlg := d.app.Dialog.OpenFile()
+	dlg.SetTitle(title)
+	dlg.CanChooseFiles(false)
+	dlg.CanChooseDirectories(true)
+	dlg.CanCreateDirectories(true)
+	if start != "" {
+		dlg.SetDirectory(start)
+	}
+	if d.win != nil {
+		dlg.AttachToWindow(d.win)
+	}
+	picked, err := dlg.PromptForSingleSelection()
+	if err != nil {
+		return "", false, err
+	}
+	if picked == "" {
+		return "", true, nil
+	}
+	return picked, false, nil
+}
+
+func (d *wailsDialogs) PickFiles(title, start string, filters []string, multi bool) ([]string, bool, error) {
+	dlg := d.app.Dialog.OpenFile()
+	dlg.SetTitle(title)
+	dlg.CanChooseFiles(true)
+	dlg.CanChooseDirectories(false)
+	if start != "" {
+		dlg.SetDirectory(start)
+	}
+	if len(filters) > 0 {
+		dlg.AddFilter("资源包", strings.Join(filters, ";"))
+	}
+	if d.win != nil {
+		dlg.AttachToWindow(d.win)
+	}
+	if multi {
+		picked, err := dlg.PromptForMultipleSelection()
+		if err != nil {
+			return nil, false, err
+		}
+		if len(picked) == 0 {
+			return nil, true, nil
+		}
+		return picked, false, nil
+	}
+	picked, err := dlg.PromptForSingleSelection()
+	if err != nil {
+		return nil, false, err
+	}
+	if picked == "" {
+		return nil, true, nil
+	}
+	return []string{picked}, false, nil
+}
+
+func (d *wailsDialogs) SaveFile(title, start, filename string) (string, bool, error) {
+	// SaveFileDialogStruct 没有 SetTitle —— 标题/初始目录/默认文件名统一走 SetOptions。
+	opts := &application.SaveFileDialogOptions{
+		Title:                title,
+		Directory:            start,
+		Filename:             filename,
+		CanCreateDirectories: true,
+	}
+	if d.win != nil {
+		opts.Window = d.win
+	}
+	dlg := d.app.Dialog.SaveFileWithOptions(opts)
+	picked, err := dlg.PromptForSingleSelection()
+	if err != nil {
+		return "", false, err
+	}
+	if picked == "" {
+		return "", true, nil
+	}
+	return picked, false, nil
 }
 
 func uiHint(uiFS fs.FS) string {

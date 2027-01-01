@@ -168,15 +168,18 @@ func (a *App) BanCheckNow() {
 }
 
 // RefreshTier 向认证服问档位（拉不到保持原值，不刷 tier_at）。
+//
+// 对齐 1.x refresh_tier 的三件副作用（缺了它们测试模式就进不去/退不出）：
+//   - 档位回落 normal：同时把测试模式收回、清指纹缓存、清掉「手动退回」标记；
+//   - 档位刚升到 beta/admin（之前不是、且 tier_at>0、玩家没手动退回）：自动切进测试模式并 emit("tier")；
+//   - 档位或模式有变化时 emit("tier", {tier, mode, auto_test})，界面据此重画/提示。
 func (a *App) RefreshTier(force bool) string {
+	now := time.Now().Unix()
 	a.mu.RLock()
-	tier := a.settings.Tier
+	tier := normTier(a.settings.Tier)
 	tierAt := a.settings.TierAt
 	a.mu.RUnlock()
-	if tier == "" {
-		tier = "normal"
-	}
-	if !force && time.Now().Unix()-tierAt < 6*3600 {
+	if !force && now-tierAt < 6*3600 {
 		return tier
 	}
 	rec := auth.Load(a.dataDir)
@@ -189,17 +192,55 @@ func (a *App) RefreshTier(force bool) string {
 	}
 	got := auth.FetchTier(context.Background(), base, rec.AccessToken, 6*time.Second)
 	if got == "" {
+		// 拉不到：保持原值，并且**不刷 tier_at** —— 记成"问过了"会让位一次
+		// 网络抖动换来 6 小时看不到新档位，那才是真坑。
 		return tier
 	}
+	var auto, clearCache, downgraded bool
 	a.mu.Lock()
-	if got != tier {
-		logging.Infof("tier", "%s → %s", tier, got)
+	prev := normTier(a.settings.Tier)
+	if got != prev {
+		logging.Infof("tier", "%s → %s", prev, got)
 	}
 	a.settings.Tier = got
-	a.settings.TierAt = time.Now().Unix()
+	if got == "normal" {
+		// 档位掉了就把测试模式一起收回去，别留个进不去的状态；
+		// 顺便清掉「手动退回」的旧标记，否则下次重发档位会被它一直挡住。
+		if a.settings.Mode == "test" {
+			a.settings.Mode = "normal"
+			clearCache = true
+			downgraded = true
+		}
+		a.settings.AutoTestOptOut = false
+	} else if (prev != "beta" && prev != "admin") &&
+		a.settings.TierAt > 0 && !a.settings.AutoTestOptOut {
+		// 档位**刚升上来**：直接切进测试模式（玩家在后台开完就不用再点一遍）。
+		// 只在「升」这一下切 —— 每次刷新都切会把玩家手动退回的常规又拽回测试服。
+		// tier_at>0 才算「升」：这台机器第一次拉档位（刚装/刚登录）不擅自切，
+		// 否则新到的 beta 玩家一登录就被扔进会回档的测试服，还白下 465MB。
+		if a.settings.Mode != "test" {
+			a.settings.Mode = "test"
+			clearCache = true
+			auto = true
+		}
+	}
+	a.settings.TierAt = now
 	a.saveSettingsLocked()
 	a.mu.Unlock()
-	return got
+	if clearCache {
+		a.clearFilecache()
+	}
+	if downgraded {
+		logging.Infof("tier", "档位回落 normal，测试模式已关闭")
+	}
+	if auto {
+		logging.Infof("tier", "档位升到 %s，已自动切到测试模式，资源目录 %s", got, a.GameDir())
+	}
+	if auto || got != prev {
+		// 通知界面重画：切换条要冒出来、文件计划要按新变体重算
+		a.Emit("tier", map[string]any{"tier": got, "mode": a.Mode(), "auto_test": auto})
+	}
+	return a.Tier()
 }
 
 // ── RPC 方法的实现 ──

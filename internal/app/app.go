@@ -127,21 +127,27 @@ func (a *App) saveSettingsLocked() {
 
 // ── 模式 / 档位 / 变体（对齐 1.x 的 mode()/tier()/variant_family()/resolve_variant_id()）──
 
+// normTier 归一档位：未知值一律按 normal（对齐 1.x tier()，防手改 settings.json）。
+func normTier(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "beta", "admin":
+		return strings.ToLower(strings.TrimSpace(t))
+	}
+	return "normal"
+}
+
 func (a *App) Tier() string {
 	a.mu.RLock()
 	t := a.settings.Tier
 	a.mu.RUnlock()
-	if t == "" {
-		t = "normal"
-	}
-	return t
+	return normTier(t)
 }
 
 // Mode 当前真正生效的模式：档位不够/清单没 server_test 一律回落 normal。
 func (a *App) Mode() string {
 	a.mu.RLock()
 	want := strings.ToLower(strings.TrimSpace(a.settings.Mode))
-	tier := a.settings.Tier
+	tier := normTier(a.settings.Tier)
 	mf := a.manifest
 	a.mu.RUnlock()
 	if want == "test" && (tier == "beta" || tier == "admin") {
@@ -157,8 +163,8 @@ func (a *App) Mode() string {
 func (a *App) EffectiveManifest() *manifest.Manifest {
 	a.mu.RLock()
 	mf := a.manifest
-	mode := a.settings.Mode
-	tier := a.settings.Tier
+	mode := strings.ToLower(strings.TrimSpace(a.settings.Mode))
+	tier := normTier(a.settings.Tier)
 	a.mu.RUnlock()
 	if mf == nil {
 		return nil

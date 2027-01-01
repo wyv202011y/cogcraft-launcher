@@ -98,7 +98,7 @@ func init() {
 		}
 		a.mu.Lock()
 		a.settings.Mode = m
-		if m == "normal" && (a.settings.Tier == "beta" || a.settings.Tier == "admin") {
+		if m == "normal" && (normTier(a.settings.Tier) == "beta" || normTier(a.settings.Tier) == "admin") {
 			a.settings.AutoTestOptOut = true
 		} else if m == "test" {
 			a.settings.AutoTestOptOut = false
@@ -111,13 +111,41 @@ func init() {
 		return a.replanLight(), nil
 	})
 
+	// set_variant 选版本。test-* 顺带把模式切成 test（要档位），full/simple 顺带切回 normal ——
+	// 界面上「4 个版本」就是一个控件，不该要求玩家先去顶栏切模式再回来选版本。
 	register("set_variant", func(a *App, args []json.RawMessage) (any, error) {
-		v := strings.TrimSpace(argStr(args, 0))
+		vid := strings.TrimSpace(argStr(args, 0))
+		if vid == "" {
+			return nil, errors.New("缺 variant")
+		}
+		fam := strings.TrimPrefix(vid, "test-")
+		wantTest := strings.HasPrefix(vid, "test-")
+		if wantTest && a.Tier() != "beta" && a.Tier() != "admin" {
+			return nil, errors.New("这个账号没有测试版本权限")
+		}
+		// 注意：Mode() 内部会取 RLock，必须在 a.mu.Lock() 之前算好，否则同 goroutine 死锁
+		wasTest := a.Mode() == "test"
+		switched := false
 		a.mu.Lock()
-		a.settings.Variant = &v
+		a.settings.Variant = &fam
+		if wantTest != wasTest {
+			if wantTest {
+				a.settings.Mode = "test"
+			} else {
+				a.settings.Mode = "normal"
+			}
+			// 玩家显式选了常规版本 = 明确表示不要测试服，别让档位刷新又把他切回去
+			a.settings.AutoTestOptOut = !wantTest
+			switched = true
+		}
 		a.saveSettingsLocked()
 		a.mu.Unlock()
-		return a.replanLight(), nil
+		if switched {
+			a.clearFilecache()
+			logging.Infof("variant", "选 %s → 模式 %s，资源目录 %s", vid, a.Mode(), a.GameDir())
+			return a.replanLight(), nil
+		}
+		return a.State(), nil
 	})
 
 	register("set_memory", func(a *App, args []json.RawMessage) (any, error) {

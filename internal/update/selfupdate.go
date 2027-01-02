@@ -375,6 +375,8 @@ if ! mv "$TARGET" "$BAK"; then
 fi
 
 rollback() {
+  # 数据已经从旧备份搬进新目录了的话先搬回备份，否则下面 rm -rf 会把用户数据一起删掉
+  __KEEP_RESTORE__
   rm -rf "$TARGET"
   if mv "$BAK" "$TARGET"; then
     echo "已回滚到旧版本"
@@ -527,7 +529,9 @@ func KeepDirsFor(root, dataDir string) []string {
 			}
 		}
 	}
-	return []string{"Contents/Frameworks/data", "Contents/Resources/data"}
+	// 兜底用 2.0 自己的数据目录：路径反推失败也绝不能把数据留在备份里被下一次启动清掉。
+	// （1.x 的 Contents/Frameworks/data 只在 1.x→2.0 升级那一次出现过，2.0 数据固定在 MacOS/data）
+	return []string{"Contents/MacOS/data"}
 }
 
 // BuildScript 生成接手脚本，返回 (脚本路径, 启动它的命令行)。
@@ -552,6 +556,7 @@ func BuildScript(root, stateDir, version string, pid int, keepDirs []string) (st
 
 	if runtime.GOOS == "darwin" {
 		keepBlock := "KEEP_FAIL=0\n"
+		keepRestore := ""
 		for _, rel := range keepDirs {
 			r := filepath.ToSlash(rel)
 			keepBlock += fmt.Sprintf(`if [ -d "$BAK/%s" ]; then
@@ -561,6 +566,11 @@ func BuildScript(root, stateDir, version string, pid int, keepDirs []string) (st
   else echo "用户数据迁移失败：%s"; KEEP_FAIL=1; fi
 fi
 `, r, r, r, r, r, r, r)
+			keepRestore += fmt.Sprintf(`if [ -d "$TARGET/%s" ] && [ ! -d "$BAK/%s" ]; then
+  mkdir -p "$(dirname "$BAK/%s")"
+  mv "$TARGET/%s" "$BAK/%s" 2>/dev/null || true
+fi
+`, r, r, r, r, r)
 		}
 		body := bashTmpl
 		reps := [][2]string{
@@ -572,6 +582,7 @@ fi
 			{"__APP__", bashQuote(version)},
 			{"__WAIT_EXIT__", fmt.Sprintf("%d", WaitExitSec)},
 			{"__KEEP_BLOCK__", keepBlock},
+			{"__KEEP_RESTORE__", keepRestore},
 		}
 		for _, kv := range reps {
 			body = strings.ReplaceAll(body, kv[0], kv[1])

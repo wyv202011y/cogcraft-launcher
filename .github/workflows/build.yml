@@ -9,7 +9,7 @@ name: build
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']
+    tags: ['v1.*']
 
 jobs:
   build-windows:

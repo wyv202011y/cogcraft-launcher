@@ -85,6 +85,50 @@ func Writable(dir string) bool {
 	return true
 }
 
+// adoptLegacyBundleData macOS：1.x 的数据在 <app>/Contents/Frameworks/data（PyInstaller 6 的
+// _MEIPASS），2.0 的数据目录是 <app>/Contents/MacOS/data（Here()/data）。1.x 自更新换上 2.0 包后
+// 旧数据仍留在 Contents/Frameworks/data（或被漏在 .cogcraft-old 备份里）—— 若当前数据目录是空的，
+// 就先把旧数据搬过来，否则玩家设置/游戏文件看起来全丢了。对应 1.x selfupdate.adopt_legacy_data 的 2.0 版。
+func adoptLegacyBundleData(dst string) {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	empty := func(d string) bool {
+		fi, err := os.Stat(d)
+		if err != nil || !fi.IsDir() {
+			return true
+		}
+		f, err := os.Open(d)
+		if err != nil {
+			return true
+		}
+		defer f.Close()
+		names, _ := f.Readdirnames(1)
+		return len(names) == 0
+	}
+	if !empty(dst) {
+		return
+	}
+	appRoot := filepath.Join(Here(), "..", "..") // Contents/MacOS → Contents → <app>.app
+	cands := []string{
+		filepath.Join(Here(), "..", "Frameworks", "data"),
+		filepath.Join(Here(), "..", "Resources", "data"),
+		filepath.Join(appRoot, "..", ".cogcraft-old", filepath.Base(appRoot), "Contents", "Frameworks", "data"),
+		filepath.Join(appRoot, "..", ".cogcraft-old", filepath.Base(appRoot), "Contents", "Resources", "data"),
+	}
+	for _, c := range cands {
+		if empty(c) {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err == nil {
+			_ = os.RemoveAll(dst) // 空壳目录，腾位置
+			if err := os.Rename(c, dst); err == nil {
+				return
+			}
+		}
+	}
+}
+
 // DataDir 数据目录：COGCRAFT_DATA_DIR 强制 → .app 内部 → 用户目录。
 func DataDir() string {
 	dataOnce.Do(func() {
@@ -92,9 +136,12 @@ func DataDir() string {
 			dataDir = forced
 			return
 		}
-		if cand := BundledDataDir(); cand != "" && Writable(cand) {
-			dataDir = cand
-			return
+		if cand := BundledDataDir(); cand != "" {
+			adoptLegacyBundleData(cand)
+			if Writable(cand) {
+				dataDir = cand
+				return
+			}
 		}
 		dataDir = UserDataDir()
 	})

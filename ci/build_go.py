@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import platform as pf
+import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +40,16 @@ def goos() -> str:
 
 
 def version_stamp() -> str:
-    """2.0.0-dev.<短 sha>.<日期>：测试包一眼能看出是哪次提交。"""
+    """正式版 tag（v2.0.0-YYYYMMDD）或 COGCRAFT_VERSION 给定 → 正式版本号（2.0.0）；
+    否则 2.0.0-dev.<短 sha>.<日期>：测试包一眼能看出是哪次提交。"""
+    env = os.environ.get("COGCRAFT_VERSION", "").strip()
+    if env:
+        return env.lstrip("v")
+    ref = os.environ.get("GITHUB_REF", "").strip()
+    if ref.startswith("refs/tags/"):
+        m = re.match(r"^v(\d+\.\d+\.\d+)-\d{8}$", ref[len("refs/tags/"):])
+        if m:
+            return m.group(1)
     try:
         sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
                              capture_output=True, text=True).stdout.strip()

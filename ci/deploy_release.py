@@ -50,10 +50,16 @@ PROXIES = [
     "https://ghfast.top/",           # 2026-12-24 DNS 解析失败，留着当备胎
 ]
 
-ASSETS = {
+ASSETS_V1 = {
     "windows-x64": "cogcraft-windows-x64.zip",
     "macos-arm64": "cogcraft-mac-arm64.zip",
 }
+# 2.0（Go 重写）产物名带 2- 前缀；tag v2.* 用它
+ASSETS_V2 = {
+    "windows-x64": "cogcraft-2-win-x64.zip",
+    "macos-arm64": "cogcraft-2-mac-arm64.zip",
+}
+ASSETS = ASSETS_V1
 STABLE_TAG = re.compile(r"^v\d+\.\d+\.\d+-\d{8}$")
 META_URL = "https://www.cogcraft.top/client/launcher/latest.json"
 
@@ -152,7 +158,12 @@ def main() -> int:
         print(f"[release] 跳过：{tag} 不是稳定版 tag（demo/预发布不推自更新）")
         return 0
 
+    global ASSETS
+    ASSETS = ASSETS_V2 if tag.startswith("v2.") else ASSETS_V1
+
     version = args.version.strip()
+    if not version and tag.startswith("v2."):
+        version = tag[1:].split("-", 1)[0]
     if not version:
         m = re.search(r'^VERSION\s*=\s*"([^"]+)"', open("app.py", encoding="utf-8").read(), re.M)
         if not m:

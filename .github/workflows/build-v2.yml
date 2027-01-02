@@ -1,8 +1,8 @@
 name: build-v2
 
-# 2.0（Go + Wails v3）测试包：Windows x64 + macOS arm64。
-# 和 1.x 的 build.yml 互不干扰：这里出的包名一律带 `2-`，也不进自更新通道。
-# 手动触发：Actions → build-v2 → Run workflow；push master（改到 Go/UI 时）自动出包。
+# 2.0（Go 重写）构建：Windows x64 + macOS arm64。
+# · push master / 手动 → 只出 artifact（测试包，不进自更新）
+# · 打 tag v2.x.y-YYYYMMDD → GitHub Release + 同步 Gitee + 写 latest.json（正式版，走 1.x 同一套自更新通道）
 on:
   workflow_dispatch:
   push:
@@ -18,6 +18,7 @@ on:
       - 'tools/**'
       - 'ci/build_go.py'
       - '.github/workflows/build-v2.yml'
+    tags: ['v2.*']
 
 jobs:
   build-windows:
@@ -57,3 +58,80 @@ jobs:
           name: cogcraft-2-mac-arm64
           path: dist/cogcraft-2-mac-arm64.zip
           retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 生成校验和
+        run: cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: 建 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
+
+  # 发布到站点 + 刷新自更新元数据（同 1.x build.yml 的 deploy job；只对稳定版 tag 生效）
+  deploy:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 判断是不是稳定版 tag
+        id: gate
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]{8}$ ]]; then
+            echo "stable=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::${GITHUB_REF_NAME} 不是稳定版 tag，跳过发布"
+          fi
+      - name: 写部署私钥
+        if: steps.gate.outputs.stable == '1'
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.HK2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+      - name: 算更新说明
+        if: steps.gate.outputs.stable == '1'
+        run: |
+          NOTES_FILE="release_notes/${GITHUB_REF_NAME}.txt"
+          if [ -f "$NOTES_FILE" ]; then
+            NOTES=$(grep -v '^[[:space:]]*$' "$NOTES_FILE" | paste -sd'|' -)
+          else
+            PREV=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+            if [ -n "$PREV" ]; then
+              NOTES=$(git log --pretty=format:%s "$PREV"..HEAD | grep -v '^$' | head -8 | paste -sd'|' -)
+            else
+              NOTES=$(git log --pretty=format:%s -8 HEAD | paste -sd'|' -)
+            fi
+          fi
+          echo "更新说明：$NOTES"
+          echo "NOTES=$NOTES" >> "$GITHUB_ENV"
+      - name: 同步 Gitee 发行版（HK2 代传）
+        if: steps.gate.outputs.stable == '1'
+        run: |
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+            "${{ secrets.HK2_USER }}@${{ secrets.HK2_HOST }}" \
+            "bash /root/gitee-sync.sh '$GITHUB_REF_NAME'"
+      - name: 写 latest.json（2.0 正式版接入 1.x 同一更新通道）
+        if: steps.gate.outputs.stable == '1'
+        env:
+          HK2_HOST: ${{ secrets.HK2_HOST }}
+          HK2_USER: ${{ secrets.HK2_USER }}
+          HK2_KEY: /home/runner/.ssh/deploy_key
+        run: |
+          python3 ci/deploy_release.py --zip-dir dist --tag "$GITHUB_REF_NAME" --notes "$NOTES"

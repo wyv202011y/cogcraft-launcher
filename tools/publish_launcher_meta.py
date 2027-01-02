@@ -40,6 +40,9 @@ ASSET_PLATFORMS = {
     "cogcraft-mac-arm64.zip": "macos-arm64",
     "cogcraft-mac-x64.zip": "macos-x64",
     "cogcraft-linux-x64.zip": "linux-x64",
+    # 2.0（Go 重写）产物
+    "cogcraft-2-win-x64.zip": "windows-x64",
+    "cogcraft-2-mac-arm64.zip": "macos-arm64",
 }
 
 # 站点上现有的目录布局（--site-layout 时按它拼地址，别再手写一串 --url-override）

@@ -38,10 +38,16 @@ API = "https://gitee.com/api/v5"
 DEFAULT_OWNER = "cogcraft"
 DEFAULT_REPO = "cogcraft-launcher"
 
-ASSETS = {
+ASSETS_V1 = {
     "windows-x64": "cogcraft-windows-x64.zip",
     "macos-arm64": "cogcraft-mac-arm64.zip",
 }
+# 2.0（Go 重写）的产物名带 2- 前缀；走同一套 latest.json 渠道
+ASSETS_V2 = {
+    "windows-x64": "cogcraft-2-win-x64.zip",
+    "macos-arm64": "cogcraft-2-mac-arm64.zip",
+}
+ASSETS = ASSETS_V1
 EXTRA = ["SHA256SUMS.txt"]
 # 这些名字的附件是我们自己传的「当前/历史版本产物」——每个版本发的时候全清掉（配额 1GB）
 FROM = "cogcraft-release-sync/1.0"
@@ -222,6 +228,8 @@ def main() -> int:
     args = ap.parse_args()
 
     tag = args.tag.strip()
+    global ASSETS
+    ASSETS = ASSETS_V2 if tag.startswith("v2.") else ASSETS_V1
     token = os.environ.get("GITEE_TOKEN", "").strip()
     if not token:
         die("没给 GITEE_TOKEN")

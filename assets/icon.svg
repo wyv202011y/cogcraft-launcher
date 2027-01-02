@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 像素工坊图标（源）。图形=官网左上角 .brand-mark（同两条 path、同配色）：
+       外圈 #edf2f7（官网深色主题 label 色），内芯 #9fe0cc，底板 #0c1118（官网深色背景 bg-grouped 色）。
+       改图标：改这里 → 用 chromium headless 渲成 1024 PNG → 跑 ci/make_icons.py 重出 icon.png / icon.ico / icon.icns。 -->
+  <rect x="100" y="100" width="824" height="824" rx="224" fill="#0c1118"/>
+  <g transform="translate(512 512) scale(11.9) translate(-18 -19)">
+    <path d="m18 0 16 9-7 4-9-5-9 5v11l9 5 9-5 7 4-16 9L2 28V9Z" fill="#edf2f7"/>
+    <path d="m18 12 6 3.5v7L18 26l-6-3.5v-7z" fill="#9fe0cc"/>
+  </g>
+</svg>

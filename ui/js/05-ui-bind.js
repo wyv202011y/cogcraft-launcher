@@ -87,15 +87,6 @@ $('memRange').oninput = (e) => {
   }, 450);
 };
 
-let nameTimer = null;
-$('playerName').oninput = (e) => {
-  clearTimeout(nameTimer);
-  nameTimer = setTimeout(async () => {
-    await api.set_player(e.target.value);
-  }, 500);
-};
-
-
 // ══════════ 下载详情：步骤清单 ══════════
 
 

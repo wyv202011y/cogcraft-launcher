@@ -54,20 +54,30 @@ func (a *App) blockedByBanOrDelete() map[string]any {
 	return nil
 }
 
+// QQ 绑定闸门：没登录、没绑定、查不到状态一律不放行（查不到宁可让玩家重试，
+// 也不能因为一次网络抖动就放行）。登录过期/没登录的原话直接透出来，别用统一话术盖掉。
+// 前端置灰只是体验，直接调 RPC 绕不过这一道 —— 准备资源和启动游戏都走它。
+func (a *App) requireQQBound(fallback string) map[string]any {
+	st := a.AuthBindStatus()
+	ok, _ := st["ok"].(bool)
+	bound, _ := st["bound"].(bool)
+	if ok && bound {
+		return nil
+	}
+	reason, _ := st["error"].(string)
+	if reason == "" {
+		reason = fallback
+	}
+	return map[string]any{"ok": false, "error": reason}
+}
+
 // Launch 不检查文件，直接启动（界面「已就绪」状态下调用）。
 func (a *App) Launch() map[string]any {
 	if r := a.blockedByBanOrDelete(); r != nil {
 		return r
 	}
-	st := a.AuthBindStatus()
-	ok, _ := st["ok"].(bool)
-	bound, _ := st["bound"].(bool)
-	if !ok || !bound {
-		reason, _ := st["error"].(string)
-		if reason == "" {
-			reason = "还没绑定 QQ，把引导里的绑定做完再启动游戏。"
-		}
-		return map[string]any{"ok": false, "error": reason}
+	if r := a.requireQQBound("还没绑定 QQ，把引导里的绑定做完再启动游戏。"); r != nil {
+		return r
 	}
 	if !a.LoaderReady() {
 		logging.Infof("launch", "加载器没装好，先补齐再启动")
@@ -96,9 +106,12 @@ func (a *App) launchWrapper() {
 	a.launchNow(java)
 }
 
-// Start 下载/校验 + 启动。
+// Start 下载/校验 + 启动。没绑定 QQ 连准备资源都不让做。
 func (a *App) Start() map[string]any {
 	if r := a.blockedByBanOrDelete(); r != nil {
+		return r
+	}
+	if r := a.requireQQBound("还没绑定 QQ，先在账号面板绑定 QQ 号再准备游戏资源。"); r != nil {
 		return r
 	}
 	if !a.tryBusy() {

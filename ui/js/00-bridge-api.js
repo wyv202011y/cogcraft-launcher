@@ -27,7 +27,6 @@ function realApi(HWD){
     set_mode: async (m) => { HWD.mode = m; (HWD.settings = HWD.settings || {}).mode = m;
                               return clone(HWD); },
     set_memory: async (m) => { if (HWD.memory) HWD.memory.xmx_mb = m; return clone(HWD); },
-    set_player: async () => clone(HWD),
     set_auto_join: async () => clone(HWD),
     set_windowed: async () => clone(HWD),
     choose_game_dir: async () => ({cancel:true}),
@@ -175,7 +174,6 @@ function mockApi(){
     // 真后端的 state 里 mode 是顶层字段；mock 两个都写，才和真状态同形
     set_mode: async (m) => { HWD.mode = m; (HWD.settings = HWD.settings || {}).mode = m;
                               return clone(HWD); },
-    set_player: async () => clone(HWD),
     set_auto_join: async () => clone(HWD),
     set_windowed: async () => clone(HWD),
     choose_game_dir: async () => ({cancel:true}),

@@ -157,16 +157,6 @@ func init() {
 		return a.State(), nil
 	})
 
-	register("set_player", func(a *App, args []json.RawMessage) (any, error) {
-		name := strings.TrimSpace(argStr(args, 0))
-		a.mu.Lock()
-		a.settings.PlayerName = name
-		a.settings.PlayerNameSet = true
-		a.saveSettingsLocked()
-		a.mu.Unlock()
-		return a.State(), nil
-	})
-
 	register("set_auto_join", func(a *App, args []json.RawMessage) (any, error) {
 		a.mu.Lock()
 		a.settings.AutoJoin = argBool(args, 0)

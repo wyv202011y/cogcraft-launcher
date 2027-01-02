@@ -173,7 +173,6 @@ function render(st){
     rows.appendChild(d);
   });
 
-  $('playerName').value = (st.settings || {}).player_name || '';
   // 服务器地址：留空 = 自动（内网可达走内网，否则公网）
   // 注意变量名别用 srv —— render() 里后面已经有一个 const srv，重名会让整个脚本语法失败
   const srvInfo = st.server || {};

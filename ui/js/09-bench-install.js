@@ -22,7 +22,13 @@ async function startInstall(){
   if (busy) return;
   resetSteps();
   const r = await api.start();
-  if (r && r.ok === false){ toast(r.error); return; }
+  if (r && r.ok === false){
+    const why = r.error || '开始失败';
+    $('pText').textContent = why;
+    setBar('error');
+    toast(why);
+    return;
+  }
   busy = true;
   $('btnMain').disabled = true;
   $('btnMain').textContent = '准备中';
